@@ -1,0 +1,36 @@
+{
+  "expo": {
+    "name": "Voz ES-BS",
+    "slug": "voz-es-bs",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "plugins": [
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Voz ES-BS necesita el micrófono para transcribir tu voz en este dispositivo.",
+          "enableBackgroundRecording": false,
+          "enableBackgroundPlayback": false
+        }
+      ]
+    ],
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.educationhubai.vozesbs"
+    },
+    "android": {
+      "package": "com.educationhubai.vozesbs",
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
+      ]
+    },
+    "extra": {
+      "eas": {
+        "projectId": "01137e6c-d508-400a-8351-76822b42e3b0"
+      }
+    }
+  }
+}

@@ -1,0 +1,855 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AudioModule,
+  AudioQuality,
+  IOSOutputFormat,
+  setAudioModeAsync,
+  useAudioRecorder,
+} from 'expo-audio';
+import Constants from 'expo-constants';
+import { File } from 'expo-file-system';
+import {
+  ActivityIndicator,
+  Keyboard,
+  Platform,
+  Pressable,
+  SafeAreaView,
+  ScrollView,
+  StatusBar,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+
+import {
+  downloadWhisperModel,
+  getInstalledWhisperModel,
+  WHISPER_MODEL_BYTES,
+  WHISPER_MODEL_NAME,
+} from './src/speech/whisperModel';
+import {
+  findPhraseTranslation,
+  phrasePairs,
+  type Direction,
+} from './src/translation/offlinePhrasebook';
+
+const MAX_CHARACTERS = 500;
+const MODEL_SIZE_LABEL = `${Math.round(WHISPER_MODEL_BYTES / 1_000_000)} MB`;
+
+// Whisper works best with mono, 16 kHz, 16-bit PCM WAV on this file-based path.
+const RECORDING_OPTIONS = {
+  extension: '.wav',
+  sampleRate: 16_000,
+  numberOfChannels: 1,
+  ios: {
+    extension: '.wav',
+    outputFormat: IOSOutputFormat.LINEARPCM,
+    audioQuality: AudioQuality.HIGH,
+    sampleRate: 16_000,
+    linearPCMBitDepth: 16,
+    linearPCMIsBigEndian: false,
+    linearPCMIsFloat: false,
+  },
+};
+
+type SpeechStatus =
+  | 'needs-model'
+  | 'downloading'
+  | 'ready'
+  | 'recording'
+  | 'transcribing';
+
+// Keep whisper.rn as a dynamic import: its iOS native module is available only
+// in the EAS development build, not in Expo Go.
+async function loadWhisperContext(modelUri: string) {
+  const { initWhisper } = await import('whisper.rn');
+  return initWhisper({ filePath: modelUri });
+}
+
+type WhisperContext = Awaited<ReturnType<typeof loadWhisperContext>>;
+
+export default function App() {
+  const recorder = useAudioRecorder(RECORDING_OPTIONS);
+  const whisperContextRef = useRef<WhisperContext | null>(null);
+  const downloadControllerRef = useRef<AbortController | null>(null);
+
+  const [direction, setDirection] = useState<Direction>('es-bs');
+  const [input, setInput] = useState('');
+  const [translation, setTranslation] = useState<string | null>(null);
+  const [message, setMessage] = useState('');
+  const [modelReady, setModelReady] = useState(
+    () => getInstalledWhisperModel() !== null,
+  );
+  const [speechStatus, setSpeechStatus] = useState<SpeechStatus>(() =>
+    getInstalledWhisperModel() ? 'ready' : 'needs-model',
+  );
+  const [downloadPercent, setDownloadPercent] = useState(0);
+
+  const sourceLanguage = direction === 'es-bs' ? 'Español' : 'Bosanski';
+  const targetLanguage = direction === 'es-bs' ? 'Bosanski' : 'Español';
+  const isBusy =
+    speechStatus === 'downloading' ||
+    speechStatus === 'recording' ||
+    speechStatus === 'transcribing';
+  const isIos = Platform.OS === 'ios';
+  const nativeSpeechAvailable =
+    isIos && Constants.executionEnvironment !== 'storeClient';
+
+  const examples = useMemo(
+    () => phrasePairs.map((pair) => (direction === 'es-bs' ? pair.es : pair.bs)),
+    [direction],
+  );
+
+  useEffect(
+    () => () => {
+      downloadControllerRef.current?.abort();
+      const context = whisperContextRef.current;
+      if (context) void context.release().catch(() => undefined);
+    },
+    [],
+  );
+
+  function changeDirection(nextDirection: Direction) {
+    if (isBusy) return;
+    setDirection(nextDirection);
+    setInput('');
+    setTranslation(null);
+    setMessage('');
+    Keyboard.dismiss();
+  }
+
+  function translate(text = input) {
+    Keyboard.dismiss();
+    setTranslation(null);
+    setMessage('');
+
+    const cleanInput = text.trim();
+    if (!cleanInput) {
+      setMessage('Escribe una frase para buscar su traducción.');
+      return;
+    }
+
+    const result = findPhraseTranslation(cleanInput, direction);
+    if (result) {
+      setTranslation(result);
+      return;
+    }
+
+    setMessage(
+      'Esta frase aún no está en la lista local. La Fase 2 reconoce voz, pero todavía no traduce texto libre.',
+    );
+  }
+
+  function applyRecognizedText(text: string) {
+    const cleanText = text.trim();
+    if (!cleanText) {
+      setMessage('No se detectó una frase. Prueba de nuevo hablando cerca del micrófono.');
+      return;
+    }
+
+    setInput(cleanText.slice(0, MAX_CHARACTERS));
+    setTranslation(null);
+    const phraseTranslation = findPhraseTranslation(cleanText, direction);
+    if (phraseTranslation) {
+      setTranslation(phraseTranslation);
+      setMessage('Voz transcrita en el dispositivo.');
+    } else {
+      setMessage(
+        'Voz transcrita en el dispositivo. Esta frase aún no está en la lista de traducciones.',
+      );
+    }
+  }
+
+  async function startRecording() {
+    if (!isIos) {
+      setMessage('La integración de voz de esta fase está preparada para iPhone.');
+      return;
+    }
+    if (!nativeSpeechAvailable) {
+      setMessage('Expo Go no incluye whisper.rn. Instala el development build de EAS para usar el micrófono con Whisper.');
+      return;
+    }
+    if (!modelReady || !getInstalledWhisperModel()) {
+      setMessage('Descarga primero el modelo de voz con conexión a internet.');
+      return;
+    }
+
+    try {
+      const permission = await AudioModule.requestRecordingPermissionsAsync();
+      if (!permission.granted) {
+        setMessage(
+          permission.canAskAgain
+            ? 'Da permiso al micrófono para grabar una frase.'
+            : 'El micrófono está bloqueado. Activa su permiso para esta app en Ajustes del iPhone.',
+        );
+        return;
+      }
+
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await recorder.prepareToRecordAsync();
+      recorder.record();
+      setTranslation(null);
+      setMessage('Grabando… toca «Detener y transcribir» al terminar la frase.');
+      setSpeechStatus('recording');
+    } catch {
+      setMessage('No se pudo iniciar la grabación. Comprueba el permiso del micrófono.');
+      setSpeechStatus('ready');
+    }
+  }
+
+  async function stopAndTranscribe() {
+    setSpeechStatus('transcribing');
+    setMessage('Preparando la transcripción local…');
+    Keyboard.dismiss();
+    let audioUri: string | null = null;
+
+    try {
+      await recorder.stop();
+      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
+      audioUri = recorder.uri;
+      const model = getInstalledWhisperModel();
+
+      if (!audioUri) throw new Error('No se encontró el archivo de audio.');
+      if (!model) throw new Error('El modelo de Whisper no está instalado.');
+
+      let context = whisperContextRef.current;
+      if (!context) {
+        setMessage('Cargando Whisper en el dispositivo…');
+        context = await loadWhisperContext(model.uri);
+        whisperContextRef.current = context;
+      }
+
+      setMessage('Reconociendo voz en el dispositivo…');
+      const { promise } = context.transcribe(audioUri, {
+        language: direction === 'es-bs' ? 'es' : 'bs',
+      });
+      const result = await promise;
+      applyRecognizedText(result.result);
+    } catch (error) {
+      const detail = error instanceof Error ? ` (${error.message})` : '';
+      setMessage(`No se pudo transcribir el audio. Prueba una frase más corta.${detail}`);
+    } finally {
+      if (audioUri) {
+        try {
+          new File(audioUri).delete();
+        } catch {
+          // A cache cleanup failure must not block the next recording.
+        }
+      }
+      setSpeechStatus('ready');
+    }
+  }
+
+  async function downloadModel() {
+    if (!isIos) {
+      setMessage('El modelo de voz de esta fase está preparado para iPhone.');
+      return;
+    }
+    if (!nativeSpeechAvailable) {
+      setMessage('Instala primero el development build de EAS; Expo Go no puede usar el modelo nativo.');
+      return;
+    }
+
+    const controller = new AbortController();
+    downloadControllerRef.current = controller;
+    setSpeechStatus('downloading');
+    setDownloadPercent(0);
+    setMessage('Descargando el modelo. Puedes cancelar y continuar más tarde.');
+
+    try {
+      await downloadWhisperModel((bytesWritten, totalBytes) => {
+        const denominator = totalBytes > 0 ? totalBytes : WHISPER_MODEL_BYTES;
+        setDownloadPercent(Math.min(100, Math.floor((bytesWritten / denominator) * 100)));
+      }, controller.signal);
+      setModelReady(true);
+      setSpeechStatus('ready');
+      setMessage('Modelo instalado y verificado. La transcripción ya funciona sin conexión.');
+    } catch (error) {
+      const cancelled = error instanceof Error && error.name === 'AbortError';
+      setMessage(
+        cancelled
+          ? 'Descarga cancelada.'
+          : 'No se pudo descargar el modelo. Comprueba la conexión y vuelve a intentarlo.',
+      );
+      const installed = getInstalledWhisperModel() !== null;
+      setModelReady(installed);
+      setSpeechStatus(installed ? 'ready' : 'needs-model');
+    } finally {
+      downloadControllerRef.current = null;
+    }
+  }
+
+  function cancelDownload() {
+    downloadControllerRef.current?.abort();
+  }
+
+  function selectExample(example: string) {
+    setInput(example);
+    setTranslation(null);
+    setMessage('');
+    translate(example);
+  }
+
+  function clear() {
+    setInput('');
+    setTranslation(null);
+    setMessage('');
+    Keyboard.dismiss();
+  }
+
+  const speechButtonLabel =
+    speechStatus === 'recording'
+      ? 'Detener y transcribir'
+      : speechStatus === 'transcribing'
+        ? 'Transcribiendo…'
+        : 'Hablar y transcribir';
+
+  return (
+    <SafeAreaView style={styles.safeArea}>
+      <StatusBar barStyle="dark-content" />
+      <ScrollView
+        contentContainerStyle={styles.page}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={styles.header}>
+          <View style={styles.brandMark}>
+            <Text style={styles.brandMarkText}>↔</Text>
+          </View>
+          <View style={styles.headerCopy}>
+            <Text style={styles.eyebrow}>ESPAÑOL · BOSANSKI</Text>
+            <Text style={styles.title}>Traductor de bolsillo</Text>
+          </View>
+        </View>
+
+        <View style={styles.offlineBanner}>
+          <View style={[styles.offlineDot, !modelReady && styles.offlineDotPending]} />
+          <Text style={styles.offlineText}>
+            {modelReady ? 'Voz disponible sin conexión' : 'Voz offline: instala el modelo'}
+          </Text>
+          <Text style={styles.phaseTag}>FASE 2</Text>
+        </View>
+
+        <View style={styles.modelCard}>
+          <View style={styles.modelCopy}>
+            <Text style={styles.cardLabel}>RECONOCIMIENTO DE VOZ</Text>
+            <Text style={styles.modelDescription}>
+              {!isIos
+                ? 'La integración de voz de esta fase está preparada para iPhone.'
+                : !nativeSpeechAvailable
+                  ? 'Instala el development build de EAS para descargar y ejecutar Whisper.'
+                  : modelReady
+                ? `${WHISPER_MODEL_NAME} está guardado en este iPhone (${MODEL_SIZE_LABEL}).`
+                : `Descarga única de ${WHISPER_MODEL_NAME} (${MODEL_SIZE_LABEL}). Requiere internet.`}
+            </Text>
+          </View>
+          {!nativeSpeechAvailable ? (
+            <Text style={styles.buildRequiredLabel}>BUILD EAS</Text>
+          ) : speechStatus === 'downloading' ? (
+            <View style={styles.downloadActions}>
+              <Text style={styles.downloadPercent}>{downloadPercent}%</Text>
+              <Pressable accessibilityRole="button" onPress={cancelDownload}>
+                <Text style={styles.cancelText}>Cancelar</Text>
+              </Pressable>
+            </View>
+          ) : modelReady ? (
+            <Text style={styles.readyLabel}>LISTO</Text>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              onPress={downloadModel}
+              style={styles.downloadButton}
+            >
+              <Text style={styles.downloadButtonText}>Descargar</Text>
+            </Pressable>
+          )}
+        </View>
+
+        <Text style={styles.sectionLabel}>IDIOMA DE ENTRADA</Text>
+        <View style={styles.directionCard}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: direction === 'es-bs', disabled: isBusy }}
+            disabled={isBusy}
+            onPress={() => changeDirection('es-bs')}
+            style={[styles.languageChoice, direction === 'es-bs' && styles.languageChoiceSelected]}
+          >
+            <Text style={styles.flag}>🇪🇸</Text>
+            <Text style={[styles.languageText, direction === 'es-bs' && styles.languageTextSelected]}>
+              Hablo español
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Cambiar dirección de traducción"
+            disabled={isBusy}
+            onPress={() => changeDirection(direction === 'es-bs' ? 'bs-es' : 'es-bs')}
+            style={styles.swapButton}
+          >
+            <Text style={styles.swapIcon}>⇄</Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: direction === 'bs-es', disabled: isBusy }}
+            disabled={isBusy}
+            onPress={() => changeDirection('bs-es')}
+            style={[styles.languageChoice, direction === 'bs-es' && styles.languageChoiceSelected]}
+          >
+            <Text style={styles.flag}>🇧🇦</Text>
+            <Text style={[styles.languageText, direction === 'bs-es' && styles.languageTextSelected]}>
+              Govorim bosanski
+            </Text>
+          </Pressable>
+        </View>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{
+            disabled: !modelReady || !isIos || speechStatus === 'downloading' || speechStatus === 'transcribing',
+          }}
+          disabled={!modelReady || !isIos || speechStatus === 'downloading' || speechStatus === 'transcribing'}
+          onPress={speechStatus === 'recording' ? stopAndTranscribe : startRecording}
+          style={[
+            styles.speechButton,
+            speechStatus === 'recording' && styles.speechButtonRecording,
+            (!modelReady || !isIos || speechStatus === 'downloading' || speechStatus === 'transcribing') &&
+              styles.speechButtonDisabled,
+          ]}
+        >
+          {speechStatus === 'transcribing' ? (
+            <ActivityIndicator color="#FFFFFF" style={styles.speechSpinner} />
+          ) : (
+            <Text style={styles.micIcon}>{speechStatus === 'recording' ? '■' : '●'}</Text>
+          )}
+          <Text style={styles.speechButtonText}>{speechButtonLabel}</Text>
+        </Pressable>
+        <Text style={styles.speechHint}>
+          {isIos
+            ? nativeSpeechAvailable
+              ? 'La primera vez solicita permiso para usar el micrófono. El audio se procesa en el iPhone.'
+              : 'Expo Go no incluye el módulo Whisper. Abre esta app desde el development build de EAS.'
+            : 'Esta fase de voz está preparada para iPhone.'}
+        </Text>
+
+        <View style={styles.card}>
+          <View style={styles.cardHeading}>
+            <Text style={styles.cardLabel}>{sourceLanguage.toUpperCase()}</Text>
+            <Text style={styles.characterCount}>{input.length}/{MAX_CHARACTERS}</Text>
+          </View>
+          <TextInput
+            accessibilityLabel={`Texto en ${sourceLanguage}`}
+            multiline
+            maxLength={MAX_CHARACTERS}
+            onChangeText={(value) => {
+              setInput(value);
+              setTranslation(null);
+              setMessage('');
+            }}
+            placeholder={direction === 'es-bs' ? 'Habla o escribe en español…' : 'Govorite ili pišite na bosanskom…'}
+            placeholderTextColor="#8A91A0"
+            returnKeyType="default"
+            style={styles.input}
+            textAlignVertical="top"
+            value={input}
+          />
+          {input.length > 0 && (
+            <Pressable accessibilityRole="button" onPress={clear} style={styles.clearButton}>
+              <Text style={styles.clearButtonText}>Borrar texto</Text>
+            </Pressable>
+          )}
+        </View>
+
+        {!!message && <Text accessibilityLiveRegion="polite" style={styles.statusMessage}>{message}</Text>}
+
+        <Pressable
+          accessibilityRole="button"
+          disabled={!input.trim() || isBusy}
+          onPress={() => translate()}
+          style={[styles.translateButton, (!input.trim() || isBusy) && styles.translateButtonDisabled]}
+        >
+          <Text style={styles.translateButtonText}>Buscar en frases guardadas</Text>
+          <Text style={styles.translateButtonArrow}>→</Text>
+        </Pressable>
+
+        <View style={[styles.card, styles.resultCard]}>
+          <Text style={styles.cardLabel}>{targetLanguage.toUpperCase()}</Text>
+          {translation ? (
+            <Text accessibilityLiveRegion="polite" style={styles.translationText}>
+              {translation}
+            </Text>
+          ) : (
+            <Text style={styles.resultPlaceholder}>La traducción guardada aparecerá aquí.</Text>
+          )}
+        </View>
+
+        <View style={styles.examplesSection}>
+          <Text style={styles.sectionLabel}>PRUEBA UNA FRASE GUARDADA</Text>
+          <View style={styles.exampleList}>
+            {examples.map((example) => (
+              <Pressable
+                accessibilityRole="button"
+                key={example}
+                onPress={() => selectExample(example)}
+                style={styles.exampleChip}
+              >
+                <Text style={styles.exampleText}>{example}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+
+        <Text style={styles.footnote}>
+          El reconocimiento usa Whisper local una vez descargado el modelo. La traducción sigue limitada a las frases incluidas y conviene validarlas con la hablante nativa.
+        </Text>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: '#F4F6FA',
+  },
+  page: {
+    width: '100%',
+    maxWidth: 620,
+    alignSelf: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: 36,
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 18,
+  },
+  brandMark: {
+    width: 48,
+    height: 48,
+    borderRadius: 16,
+    backgroundColor: '#DAF3EA',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 13,
+  },
+  brandMarkText: {
+    color: '#117A5A',
+    fontSize: 28,
+    fontWeight: '700',
+  },
+  headerCopy: {
+    flex: 1,
+  },
+  eyebrow: {
+    color: '#617067',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.4,
+    marginBottom: 4,
+  },
+  title: {
+    color: '#17221D',
+    fontSize: 24,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+  },
+  offlineBanner: {
+    minHeight: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    marginBottom: 14,
+    borderRadius: 12,
+    backgroundColor: '#E8F7F1',
+  },
+  offlineDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#198A61',
+    marginRight: 8,
+  },
+  offlineDotPending: {
+    backgroundColor: '#D18B1D',
+  },
+  offlineText: {
+    color: '#23644D',
+    fontSize: 13,
+    fontWeight: '600',
+    flex: 1,
+  },
+  phaseTag: {
+    color: '#397B63',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.7,
+  },
+  modelCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 15,
+    borderWidth: 1,
+    borderColor: '#E4E8EE',
+    padding: 14,
+    marginBottom: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  modelCopy: {
+    flex: 1,
+    paddingRight: 10,
+  },
+  modelDescription: {
+    color: '#667486',
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: 6,
+  },
+  readyLabel: {
+    color: '#137A58',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.7,
+  },
+  buildRequiredLabel: {
+    color: '#A56B17',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.6,
+  },
+  downloadActions: {
+    alignItems: 'flex-end',
+  },
+  downloadPercent: {
+    color: '#137A58',
+    fontSize: 14,
+    fontWeight: '800',
+    marginBottom: 4,
+  },
+  cancelText: {
+    color: '#667486',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  downloadButton: {
+    backgroundColor: '#EAF6F0',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  downloadButtonText: {
+    color: '#17694D',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  sectionLabel: {
+    color: '#6E7785',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.1,
+    marginBottom: 9,
+  },
+  directionCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 5,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#E8EBF0',
+  },
+  languageChoice: {
+    flex: 1,
+    minHeight: 54,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexDirection: 'row',
+    paddingHorizontal: 5,
+  },
+  languageChoiceSelected: {
+    backgroundColor: '#EAF6F0',
+  },
+  flag: {
+    fontSize: 17,
+    marginRight: 7,
+  },
+  languageText: {
+    color: '#657080',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  languageTextSelected: {
+    color: '#17694D',
+    fontWeight: '800',
+  },
+  swapButton: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#F2F4F7',
+  },
+  swapIcon: {
+    color: '#526070',
+    fontSize: 19,
+    fontWeight: '700',
+  },
+  speechButton: {
+    minHeight: 58,
+    borderRadius: 16,
+    backgroundColor: '#137A58',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 2,
+  },
+  speechButtonRecording: {
+    backgroundColor: '#B44444',
+  },
+  speechButtonDisabled: {
+    backgroundColor: '#9ABDAF',
+  },
+  micIcon: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    marginRight: 10,
+  },
+  speechSpinner: {
+    marginRight: 10,
+  },
+  speechButtonText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  speechHint: {
+    color: '#7D8794',
+    fontSize: 11,
+    lineHeight: 16,
+    textAlign: 'center',
+    marginTop: 7,
+    marginBottom: 16,
+  },
+  card: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: '#E4E8EE',
+    padding: 16,
+    marginBottom: 12,
+  },
+  cardHeading: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  cardLabel: {
+    color: '#737D8A',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1,
+  },
+  characterCount: {
+    color: '#9098A4',
+    fontSize: 11,
+  },
+  input: {
+    minHeight: 112,
+    color: '#1C2631',
+    fontSize: 17,
+    lineHeight: 25,
+    padding: 0,
+  },
+  clearButton: {
+    alignSelf: 'flex-end',
+    paddingTop: 8,
+  },
+  clearButtonText: {
+    color: '#667486',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  statusMessage: {
+    color: '#667486',
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: -4,
+    marginBottom: 10,
+    paddingHorizontal: 3,
+  },
+  translateButton: {
+    minHeight: 52,
+    borderRadius: 15,
+    backgroundColor: '#4B6477',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
+  translateButtonDisabled: {
+    backgroundColor: '#AEB8C1',
+  },
+  translateButtonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '800',
+    marginRight: 9,
+  },
+  translateButtonArrow: {
+    color: '#FFFFFF',
+    fontSize: 20,
+    fontWeight: '700',
+  },
+  resultCard: {
+    minHeight: 112,
+    marginBottom: 21,
+  },
+  translationText: {
+    color: '#17221D',
+    fontSize: 20,
+    lineHeight: 29,
+    fontWeight: '600',
+    marginTop: 14,
+  },
+  resultPlaceholder: {
+    color: '#8A91A0',
+    fontSize: 15,
+    lineHeight: 22,
+    marginTop: 14,
+  },
+  examplesSection: {
+    marginBottom: 16,
+  },
+  exampleList: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    marginHorizontal: -4,
+  },
+  exampleChip: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#E1E6EC',
+    borderWidth: 1,
+    borderRadius: 22,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    margin: 4,
+  },
+  exampleText: {
+    color: '#364353',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  footnote: {
+    color: '#7D8794',
+    fontSize: 11,
+    lineHeight: 17,
+    textAlign: 'center',
+    paddingHorizontal: 5,
+  },
+});
