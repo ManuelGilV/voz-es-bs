@@ -9,6 +9,8 @@ import {
 } from 'expo-audio';
 import Constants from 'expo-constants';
 import { File } from 'expo-file-system';
+import * as Speech from 'expo-speech';
+import { VoiceQuality, type Voice } from 'expo-speech';
 import {
   ActivityIndicator,
   Keyboard,
@@ -79,12 +81,51 @@ type SpeechStatus =
   | 'recording'
   | 'transcribing';
 
+type PlaybackStatus = 'idle' | 'starting' | 'speaking';
+
+type TranslationVoice = {
+  voice: Voice;
+  description: string;
+};
+
+function normalizedLocale(language: string) {
+  return language.toLowerCase().replace(/_/gu, '-');
+}
+
+function bestVoice(voices: Voice[], matches: (locale: string) => boolean) {
+  return voices
+    .filter((voice) => matches(normalizedLocale(voice.language)))
+    .sort((left, right) => {
+      const quality = (voice: Voice) =>
+        voice.quality === VoiceQuality.Enhanced ? 1 : 0;
+      return quality(right) - quality(left);
+    })[0];
+}
+
+function selectTranslationVoice(voices: Voice[], direction: Direction): TranslationVoice | null {
+  if (direction === 'es-bs') {
+    const bosnian = bestVoice(voices, (locale) => /^bs(?:-|$)/u.test(locale));
+    if (bosnian) return { voice: bosnian, description: 'bosnia' };
+
+    const croatian = bestVoice(voices, (locale) => /^hr(?:-|$)/u.test(locale));
+    if (croatian) return { voice: croatian, description: 'croata (aproximación al bosnio)' };
+
+    const serbian = bestVoice(voices, (locale) => /^sr(?:-|$)/u.test(locale));
+    if (serbian) return { voice: serbian, description: 'serbia (aproximación al bosnio)' };
+    return null;
+  }
+
+  const spanish = bestVoice(voices, (locale) => /^es(?:-|$)/u.test(locale));
+  if (!spanish) return null;
+  return { voice: spanish, description: 'española' };
+}
+
 // Keep whisper.rn as a dynamic import: its iOS native module is not included
 // in Expo Go and is available only in the installed iOS app build.
 async function loadWhisperContext(modelUri: string) {
   // whisper.rn 0.7.4 exposes its root entry through the "index" subpath.
   const { initWhisper } = await import('whisper.rn/index');
-  return initWhisper({ filePath: modelUri });
+  return initWhisper({ filePath: modelUri, useGpu: true });
 }
 
 type WhisperContext = Awaited<ReturnType<typeof loadWhisperContext>>;
@@ -92,9 +133,11 @@ type WhisperContext = Awaited<ReturnType<typeof loadWhisperContext>>;
 export default function App() {
   const recorder = useAudioRecorder(RECORDING_OPTIONS);
   const whisperContextRef = useRef<WhisperContext | null>(null);
+  const whisperLoadPromiseRef = useRef<Promise<WhisperContext> | null>(null);
   const translatorRef = useRef<Small100Translator | null>(null);
   const downloadControllerRef = useRef<AbortController | null>(null);
   const translationDownloadControllerRef = useRef<AbortController | null>(null);
+  const playbackRequestRef = useRef(0);
 
   const [direction, setDirection] = useState<Direction>('es-bs');
   const [input, setInput] = useState('');
@@ -114,6 +157,9 @@ export default function App() {
     getInstalledSmall100Model() ? 'ready' : 'needs-model',
   );
   const [translationDownloadPercent, setTranslationDownloadPercent] = useState(0);
+  const [translationProgress, setTranslationProgress] = useState(0);
+  const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>('idle');
+  const [transcriptionPercent, setTranscriptionPercent] = useState(0);
 
   const sourceLanguage = direction === 'es-bs' ? 'Español' : 'Bosanski';
   const targetLanguage = direction === 'es-bs' ? 'Bosanski' : 'Español';
@@ -135,6 +181,7 @@ export default function App() {
     () => () => {
       downloadControllerRef.current?.abort();
       translationDownloadControllerRef.current?.abort();
+      void Speech.stop();
       void releaseWhisperContext();
       void releaseTranslator();
     },
@@ -142,9 +189,105 @@ export default function App() {
   );
 
   async function releaseWhisperContext() {
-    const context = whisperContextRef.current;
+    let context = whisperContextRef.current;
+    if (!context && whisperLoadPromiseRef.current) {
+      try {
+        context = await whisperLoadPromiseRef.current;
+      } catch {
+        // The caller can retry loading Whisper on the next recording.
+      }
+    }
     whisperContextRef.current = null;
     if (context) await context.release().catch(() => undefined);
+  }
+
+  async function getWhisperContext(modelUri: string) {
+    if (whisperContextRef.current) return whisperContextRef.current;
+
+    let pending = whisperLoadPromiseRef.current;
+    if (!pending) {
+      pending = loadWhisperContext(modelUri);
+      whisperLoadPromiseRef.current = pending;
+    }
+
+    try {
+      const context = await pending;
+      whisperContextRef.current = context;
+      return context;
+    } finally {
+      if (whisperLoadPromiseRef.current === pending) {
+        whisperLoadPromiseRef.current = null;
+      }
+    }
+  }
+
+  async function stopSpokenTranslation() {
+    playbackRequestRef.current += 1;
+    await Speech.stop().catch(() => undefined);
+    setPlaybackStatus('idle');
+  }
+
+  async function playTranslation() {
+    if (!translation) return;
+
+    const requestId = playbackRequestRef.current + 1;
+    playbackRequestRef.current = requestId;
+    setPlaybackStatus('starting');
+    setMessage('Buscando una voz instalada en el iPhone…');
+
+    try {
+      const voices = await Speech.getAvailableVoicesAsync();
+      if (playbackRequestRef.current !== requestId) return;
+
+      const selected = selectTranslationVoice(voices, direction);
+      if (!selected) {
+        setPlaybackStatus('idle');
+        setMessage(
+          direction === 'es-bs'
+            ? 'Este iPhone no ofrece una voz bosnia, croata ni serbia. Descarga una voz croata en Ajustes para escuchar esta traducción.'
+            : 'Este iPhone no ofrece una voz española. Descarga una voz española en Ajustes para escuchar esta traducción.',
+        );
+        return;
+      }
+
+      await setAudioModeAsync({
+        allowsRecording: false,
+        playsInSilentMode: true,
+        shouldRouteThroughEarpiece: false,
+      });
+      if (playbackRequestRef.current !== requestId) return;
+
+      setMessage(`Reproduciendo con voz ${selected.description}.`);
+      Speech.speak(translation, {
+        voice: selected.voice.identifier,
+        language: selected.voice.language,
+        useApplicationAudioSession: true,
+        rate: 0.48,
+        pitch: 1,
+        volume: 1,
+        onStart: () => {
+          if (playbackRequestRef.current === requestId) setPlaybackStatus('speaking');
+        },
+        onDone: () => {
+          if (playbackRequestRef.current === requestId) setPlaybackStatus('idle');
+        },
+        onStopped: () => {
+          if (playbackRequestRef.current === requestId) setPlaybackStatus('idle');
+        },
+        onError: (error) => {
+          if (playbackRequestRef.current === requestId) {
+            setPlaybackStatus('idle');
+            setMessage(`No se pudo reproducir la voz: ${error.message}`);
+          }
+        },
+      });
+    } catch (error) {
+      if (playbackRequestRef.current === requestId) {
+        setPlaybackStatus('idle');
+        const detail = error instanceof Error ? ` ${error.message}` : '';
+        setMessage(`No se pudo iniciar la reproducción.${detail}`);
+      }
+    }
   }
 
   async function releaseTranslator() {
@@ -155,6 +298,7 @@ export default function App() {
 
   function changeDirection(nextDirection: Direction) {
     if (isBusy) return;
+    if (playbackStatus !== 'idle') void stopSpokenTranslation();
     setDirection(nextDirection);
     setInput('');
     setTranslation(null);
@@ -163,6 +307,7 @@ export default function App() {
   }
 
   async function translate(text = input) {
+    if (playbackStatus !== 'idle') await stopSpokenTranslation();
     Keyboard.dismiss();
     setTranslation(null);
     setMessage('');
@@ -177,6 +322,8 @@ export default function App() {
       setMessage('La traducción local necesita el IPA instalado; Expo Go no incluye ONNX Runtime.');
       return;
     }
+
+    setTranslationProgress(0);
 
     const model = getInstalledSmall100Model();
     if (!model) {
@@ -200,7 +347,10 @@ export default function App() {
 
       setTranslationStatus('translating');
       setMessage('Traduciendo en el dispositivo, sin enviar el texto a internet…');
-      const result = await translator.translate(cleanInput, direction);
+      const result = await translator.translate(cleanInput, direction, (percent) => {
+        setTranslationProgress(percent);
+        setMessage(`Traduciendo en el dispositivo… ${percent}%`);
+      });
       setTranslation(result || 'No se obtuvo una traducción. Prueba con otra frase.');
       setMessage('Traducción local lista. Comprueba los matices con una hablante nativa.');
     } catch (error) {
@@ -238,12 +388,14 @@ export default function App() {
       setMessage('Expo Go no incluye whisper.rn. Instala el IPA para iPhone con Sideloadly para usar Whisper.');
       return;
     }
-    if (!modelReady || !getInstalledWhisperModel()) {
+    const model = getInstalledWhisperModel();
+    if (!modelReady || !model) {
       setMessage('Descarga primero el modelo de voz con conexión a internet.');
       return;
     }
 
     try {
+      if (playbackStatus !== 'idle') await stopSpokenTranslation();
       const permission = await AudioModule.requestRecordingPermissionsAsync();
       if (!permission.granted) {
         setMessage(
@@ -259,8 +411,11 @@ export default function App() {
       await recorder.prepareToRecordAsync();
       recorder.record();
       setTranslation(null);
-      setMessage('Grabando… toca «Detener y transcribir» al terminar la frase.');
+      setMessage('Grabando y preparando el reconocimiento en segundo plano…');
       setSpeechStatus('recording');
+      // Load Whisper while the user is speaking so model startup does not add
+      // another pause after they tap Stop. The translator was released above.
+      void getWhisperContext(model.uri).catch(() => undefined);
     } catch {
       setMessage('No se pudo iniciar la grabación. Comprueba el permiso del micrófono.');
       setSpeechStatus('ready');
@@ -269,32 +424,40 @@ export default function App() {
 
   async function stopAndTranscribe() {
     setSpeechStatus('transcribing');
+    setTranscriptionPercent(0);
     setMessage('Preparando la transcripción local…');
     Keyboard.dismiss();
     let audioUri: string | null = null;
 
     try {
       await recorder.stop();
-      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
+      await setAudioModeAsync({
+        allowsRecording: false,
+        playsInSilentMode: true,
+        shouldRouteThroughEarpiece: false,
+      });
       audioUri = recorder.uri;
       const model = getInstalledWhisperModel();
 
       if (!audioUri) throw new Error('No se encontró el archivo de audio.');
       if (!model) throw new Error('El modelo de Whisper no está instalado.');
 
-      let context = whisperContextRef.current;
-      if (!context) {
-        setMessage('Cargando Whisper en el dispositivo…');
-        context = await loadWhisperContext(model.uri);
-        whisperContextRef.current = context;
-      }
+      setTranscriptionPercent(0);
+      const context = await getWhisperContext(model.uri);
 
       setMessage('Reconociendo voz en el dispositivo…');
       const { promise } = context.transcribe(audioUri, {
         language: direction === 'es-bs' ? 'es' : 'bs',
         translate: false,
-        // Keep CPU use modest on older phones such as iPhone 11.
-        maxThreads: 2,
+        // Greedy decoding and four threads reduce latency on the iPhone's A13.
+        maxThreads: 4,
+        beamSize: 1,
+        bestOf: 1,
+        temperature: 0,
+        onProgress: (progress) => {
+          setTranscriptionPercent(Math.max(0, Math.min(100, Math.round(progress))));
+          setMessage(`Reconociendo voz en el dispositivo… ${Math.round(progress)}%`);
+        },
       });
       const result = await promise;
       await applyRecognizedText(result.result);
@@ -397,6 +560,7 @@ export default function App() {
   }
 
   function clear() {
+    if (playbackStatus !== 'idle') void stopSpokenTranslation();
     setInput('');
     setTranslation(null);
     setMessage('');
@@ -407,7 +571,7 @@ export default function App() {
     speechStatus === 'recording'
       ? 'Detener y transcribir'
       : speechStatus === 'transcribing'
-        ? 'Transcribiendo…'
+        ? `Reconociendo ${transcriptionPercent}%…`
         : 'Hablar y transcribir';
 
   return (
@@ -438,7 +602,7 @@ export default function App() {
                   ? 'Traducción offline; instala voz'
                   : 'Instala los modelos para usar el modo offline'}
           </Text>
-          <Text style={styles.phaseTag}>FASE 3</Text>
+          <Text style={styles.phaseTag}>FASE 4</Text>
         </View>
 
         <View style={styles.modelCard}>
@@ -614,6 +778,7 @@ export default function App() {
             multiline
             maxLength={MAX_CHARACTERS}
             onChangeText={(value) => {
+              if (playbackStatus !== 'idle') void stopSpokenTranslation();
               setInput(value);
               setTranslation(null);
               setMessage('');
@@ -653,7 +818,7 @@ export default function App() {
             {translationStatus === 'loading'
               ? 'Cargando traductor…'
               : translationStatus === 'translating'
-                ? 'Traduciendo…'
+                ? `Traduciendo ${translationProgress}%…`
                 : 'Traducir texto libre'}
           </Text>
           <Text style={styles.translateButtonArrow}>→</Text>
@@ -662,16 +827,42 @@ export default function App() {
         <View style={[styles.card, styles.resultCard]}>
           <Text style={styles.cardLabel}>{targetLanguage.toUpperCase()}</Text>
           {translation ? (
-            <Text accessibilityLiveRegion="polite" style={styles.translationText}>
-              {translation}
-            </Text>
+            <>
+              <Text accessibilityLiveRegion="polite" style={styles.translationText}>
+                {translation}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={
+                  playbackStatus === 'idle' ? 'Escuchar traducción por el altavoz' : 'Detener voz'
+                }
+                accessibilityState={{ disabled: isBusy }}
+                disabled={isBusy}
+                onPress={() => {
+                  if (playbackStatus === 'idle') void playTranslation();
+                  else void stopSpokenTranslation();
+                }}
+                style={[styles.speakerButton, isBusy && styles.speakerButtonDisabled]}
+              >
+                <Text style={styles.speakerIcon}>
+                  {playbackStatus === 'idle' ? '🔊' : '■'}
+                </Text>
+                <Text style={styles.speakerButtonText}>
+                  {playbackStatus === 'starting'
+                    ? 'Preparando voz…'
+                    : playbackStatus === 'speaking'
+                      ? 'Detener voz'
+                      : 'Escuchar traducción'}
+                </Text>
+              </Pressable>
+            </>
           ) : (
             <Text style={styles.resultPlaceholder}>La traducción aparecerá aquí.</Text>
           )}
         </View>
 
         <Text style={styles.footnote}>
-          Whisper transcribe localmente. SMaLL-100 traduce frases y texto cotidiano una vez descargado; conviene validar las traducciones con la hablante nativa, sobre todo expresiones y contexto.
+          Whisper reconoce la voz y SMaLL-100 traduce en el iPhone. La lectura en voz alta usa voces instaladas en iOS; si falta bosnio, prueba una voz croata o serbia. Para oírla, desactiva el modo silencio del iPhone.
         </Text>
       </ScrollView>
     </SafeAreaView>
@@ -898,6 +1089,29 @@ const styles = StyleSheet.create({
   speechButtonText: {
     color: '#FFFFFF',
     fontSize: 15,
+    fontWeight: '800',
+  },
+  speakerButton: {
+    alignSelf: 'flex-start',
+    minHeight: 42,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    marginTop: 16,
+    borderRadius: 12,
+    backgroundColor: '#EAF6F0',
+  },
+  speakerButtonDisabled: {
+    opacity: 0.55,
+  },
+  speakerIcon: {
+    color: '#17694D',
+    fontSize: 16,
+    marginRight: 8,
+  },
+  speakerButtonText: {
+    color: '#17694D',
+    fontSize: 13,
     fontWeight: '800',
   },
   speechHint: {

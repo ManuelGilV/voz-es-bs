@@ -1,13 +1,15 @@
 # Voz ES-BS — voz y traducción libre offline
 
-La app transcribe audio con Whisper y traduce texto libre entre español y bosnio con SMaLL-100. La transcripción y la traducción se ejecutan en el iPhone. La primera descarga de cada modelo sí requiere internet. Todavía no incluye TTS.
+La app transcribe audio con Whisper, traduce texto libre entre español y bosnio con SMaLL-100 y puede leer la traducción con las voces locales de iOS. La transcripción, la traducción y la síntesis de voz ocurren en el dispositivo. La primera descarga de los modelos de reconocimiento y traducción, y de las voces de iOS que quieras usar, requiere conexión.
 
 ## Qué hace esta fase
 
 - Permite escribir o dictar una frase en español o bosnio.
 - Traduce cualquier texto admitido por el modelo; ya no busca una coincidencia en la lista fija de frases.
 - Al terminar una transcripción, intenta traducir el texto automáticamente.
+- Permite escuchar la traducción con una voz instalada de iOS y detener la reproducción.
 - Guarda SMaLL-100 en `Documents/models/small100/<revision>/` para mantenerlo después de cerrar la app.
+- Empieza a cargar Whisper mientras grabas para que el modelo esté listo al detener la frase.
 - Libera Whisper antes de traducir y el traductor antes de empezar otra grabación para reducir la memoria simultánea.
 
 El texto que se traduce puede incluir errores de transcripción. La calidad concreta español↔bosnio debe revisarse con la hablante nativa, especialmente en nombres, expresiones, frases muy breves y vocabulario especializado. No es una traducción certificada ni sirve como único apoyo en emergencias.
@@ -19,6 +21,16 @@ La app usa la exportación int8 ONNX de SMaLL-100, que incluye los códigos `es`
 La exportación y el modelo están bajo MIT. Los avisos de SMaLL-100, el tokenizer y la biblioteca de hashes están en `THIRD_PARTY_NOTICES.md`.
 
 Argos Translate no se usa porque su índice oficial actual no ofrece una ruta con bosnio. NLLB-200 sigue siendo otra referencia posible, pero su licencia es CC-BY-NC-4.0 y sus exportaciones móviles son mayores. SMaLL-100 evita esa restricción de licencia; hace falta comprobar su calidad real para este par con la hablante nativa.
+
+## Lectura en voz alta
+
+La app usa `expo-speech` y el sintetizador integrado de iOS. Apple genera el audio en el dispositivo; no se envía el texto a un servidor. La voz debe estar disponible en el iPhone. Para bosnio, la app prefiere una voz bosnia y, si no aparece, prueba croata y luego serbia. La voz aproximada se anuncia en pantalla; no se convierte en una voz bosnia nativa. Si iOS ofrece esas voces pero no las tienes instaladas, descárgalas en **Ajustes → Accesibilidad → Contenido leído (o Leer y hablar) → Voces**. Para español, selecciona una voz cuyo idioma empiece por `es`.
+
+En iPhone físico, `expo-speech` puede no sonar con el interruptor de silencio activado; apágalo y sube el volumen multimedia. La reproducción usa la salida normal del teléfono, que suele ser el altavoz si no hay auriculares conectados.
+
+## Menor espera al hablar
+
+Al empezar a grabar, la app carga Whisper mientras la persona habla. Al detener, muestra el progreso que informa Whisper en vez de dejar el botón sin respuesta. La transcripción usa cuatro hilos y decodificación greedy (`beamSize: 1`, `bestOf: 1`) para priorizar rapidez. Greedy puede reducir algo la precisión frente a una búsqueda más amplia; verifica en especial nombres propios, frases cortas y bosnio. La traducción sigue siendo la decodificación greedy existente de SMaLL-100. El tiempo real depende del iPhone, la duración de la frase y la carga del dispositivo.
 
 ## Expo Go y compilación para iPhone
 

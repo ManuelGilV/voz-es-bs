@@ -54,7 +54,7 @@ export class Small100Translator {
 
     const options = {
       executionProviders: ['cpu'],
-      intraOpNumThreads: 2,
+      intraOpNumThreads: 4,
     } as const;
 
     const encoder = await ort.InferenceSession.create(nativePath(model.encoder), options);
@@ -67,7 +67,11 @@ export class Small100Translator {
     }
   }
 
-  async translate(text: string, direction: Direction): Promise<string> {
+  async translate(
+    text: string,
+    direction: Direction,
+    onProgress?: (percent: number) => void,
+  ): Promise<string> {
     const cleanText = text.trim();
     if (!cleanText) return '';
 
@@ -153,6 +157,7 @@ export class Small100Translator {
         }
 
         const nextToken = this.argmaxLastToken(logits);
+        onProgress?.(Math.min(100, Math.round(((step + 1) / MAX_GENERATED_TOKENS) * 100)));
         if (nextToken === END_OF_SEQUENCE_ID) {
           disposeOutputMap(decoderOutputs);
           break;
