@@ -3,6 +3,7 @@ import type { InferenceSession as OrtInferenceSession, Tensor as OrtTensor } fro
 
 import type { Direction } from './types';
 import type { InstalledSmall100Model } from './small100Model';
+import { findKnownPhraseTranslation } from './offlinePhrasebook';
 import { Small100Tokenizer } from './small100Tokenizer';
 
 const DECODER_LAYERS = 3;
@@ -75,6 +76,20 @@ export class Small100Translator {
     const cleanText = text.trim();
     if (!cleanText) return '';
 
+    const knownPhrase = findKnownPhraseTranslation(cleanText, direction);
+    if (knownPhrase) {
+      onProgress?.(100);
+      return knownPhrase;
+    }
+
+    return this.translateSingle(cleanText, direction, onProgress);
+  }
+
+  private async translateSingle(
+    cleanText: string,
+    direction: Direction,
+    onProgress?: (percent: number) => void,
+  ): Promise<string> {
     const targetLanguage = direction === 'es-bs' ? 'bs' : 'es';
     const targetToken = this.languageTokens[targetLanguage];
     if (targetToken === undefined) {

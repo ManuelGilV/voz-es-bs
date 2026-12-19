@@ -32,6 +32,7 @@ import {
   WHISPER_MODEL_NAME,
 } from './src/speech/whisperModel';
 import type { Direction } from './src/translation/types';
+import { findKnownPhraseTranslation } from './src/translation/offlinePhrasebook';
 import {
   downloadSmall100Model,
   getInstalledSmall100Model,
@@ -175,6 +176,10 @@ export default function App() {
     isIos && Constants.executionEnvironment !== 'storeClient';
   const nativeTranslationAvailable =
     isIos && Constants.executionEnvironment !== 'storeClient';
+  const knownPhraseTranslation = findKnownPhraseTranslation(input, direction);
+  const canTranslate =
+    Boolean(knownPhraseTranslation) ||
+    (translationModelReady && nativeTranslationAvailable);
   const allModelsReady = modelReady && translationModelReady;
 
   useEffect(
@@ -318,6 +323,14 @@ export default function App() {
       return;
     }
 
+    const knownPhrase = findKnownPhraseTranslation(cleanInput, direction);
+    if (knownPhrase) {
+      setTranslation(knownPhrase);
+      setTranslationProgress(100);
+      setMessage('Traducción local de una frase habitual lista.');
+      return;
+    }
+
     if (!nativeTranslationAvailable) {
       setMessage('La traducción local necesita el IPA instalado; Expo Go no incluye ONNX Runtime.');
       return;
@@ -371,11 +384,6 @@ export default function App() {
 
     setInput(cleanText.slice(0, MAX_CHARACTERS));
     setTranslation(null);
-    if (!getInstalledSmall100Model()) {
-      setMessage('Voz transcrita en el dispositivo. Descarga el modelo para traducir texto libre.');
-      return;
-    }
-
     await translate(cleanText);
   }
 
@@ -806,11 +814,11 @@ export default function App() {
 
         <Pressable
           accessibilityRole="button"
-          disabled={!input.trim() || !translationModelReady || !nativeTranslationAvailable || isBusy}
+          disabled={!input.trim() || !canTranslate || isBusy}
           onPress={() => translate()}
           style={[
             styles.translateButton,
-            (!input.trim() || !translationModelReady || !nativeTranslationAvailable || isBusy) &&
+            (!input.trim() || !canTranslate || isBusy) &&
               styles.translateButtonDisabled,
           ]}
         >
