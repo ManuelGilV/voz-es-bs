@@ -82,7 +82,7 @@ jobs:
           fi
 
           xcodebuild -list -json -workspace "$workspace" > build/logs/xcode-list.json
-          scheme="$(python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); info=data.get("workspace", data.get("project", {})); schemes=info.get("schemes", []); print(schemes[0] if schemes else "")' build/logs/xcode-list.json)"
+          scheme="$(python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); info=data.get("workspace", data.get("project", {})); schemes=info.get("schemes", []); name=info.get("name"); print(name if name in schemes else "")' build/logs/xcode-list.json)"
           if [[ -z "$scheme" ]]; then
             echo "::error::No shared Xcode scheme was found in $workspace"
             cat build/logs/xcode-list.json
