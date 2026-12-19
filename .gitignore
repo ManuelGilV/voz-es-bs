@@ -5,3 +5,8 @@ web-build/
 *.log
 ios/
 android/
+.env*
+build/
+*.ipa
+*.xcarchive
+*.dSYM.zip

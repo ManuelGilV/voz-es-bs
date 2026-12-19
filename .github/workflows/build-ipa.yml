@@ -1,0 +1,184 @@
+name: Build unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned iOS IPA
+    runs-on: macos-26
+    # To test Xcode 27 separately, change the runner label below. SDK 58 and
+    # expo-dev-client have reports of build issues with Xcode 27.0.
+    # runs-on: xcode-27
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Select Xcode 26.6
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode_developer_dir="/Applications/Xcode_26.6.app/Contents/Developer"
+          if [[ ! -d "$xcode_developer_dir" ]]; then
+            echo "::error::Xcode 26.6 was not found at $xcode_developer_dir"
+            exit 1
+          fi
+          sudo xcode-select --switch "$xcode_developer_dir"
+          echo "DEVELOPER_DIR=$xcode_developer_dir" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install npm dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          framework="node_modules/whisper.rn/ios/rnwhisper.xcframework"
+          if [[ ! -d "$framework" ]]; then
+            echo "::error::whisper.rn did not install its iOS framework: $framework"
+            exit 1
+          fi
+          echo "Verified $framework"
+
+      - name: Generate the iOS project with Expo SDK 58
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          CI=1 npx expo prebuild --platform ios --clean --no-install 2>&1 | tee build/logs/prebuild.log
+
+      - name: Install CocoaPods dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
+          (cd ios && pod install) 2>&1 | tee build/logs/pod-install.log
+
+      - name: Detect the workspace and shared scheme
+        id: xcode-project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          workspace="$(find ios -maxdepth 1 -type d -name '*.xcworkspace' -print -quit)"
+          if [[ -z "$workspace" ]]; then
+            echo "::error::Expo prebuild did not create an iOS .xcworkspace"
+            exit 1
+          fi
+
+          xcodebuild -list -json -workspace "$workspace" > build/logs/xcode-list.json
+          scheme="$(python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); info=data.get("workspace", data.get("project", {})); schemes=info.get("schemes", []); print(schemes[0] if schemes else "")' build/logs/xcode-list.json)"
+          if [[ -z "$scheme" ]]; then
+            echo "::error::No shared Xcode scheme was found in $workspace"
+            cat build/logs/xcode-list.json
+            exit 1
+          fi
+
+          echo "workspace=$workspace" >> "$GITHUB_OUTPUT"
+          echo "scheme=$scheme" >> "$GITHUB_OUTPUT"
+          echo "Using workspace: $workspace"
+          echo "Using scheme: $scheme"
+
+      - name: Build an unsigned Release app for iPhone
+        shell: bash
+        env:
+          WORKSPACE: ${{ steps.xcode-project.outputs.workspace }}
+          SCHEME: ${{ steps.xcode-project.outputs.scheme }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            build 2>&1 | tee build/logs/xcodebuild.log
+
+      - name: Package the IPA with its embedded JavaScript bundle
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          products_dir="build/Build/Products/Release-iphoneos"
+          app_path="$(find "$products_dir" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          if [[ -z "$app_path" ]]; then
+            echo "::error::No .app bundle was generated in $products_dir"
+            exit 1
+          fi
+          if [[ ! -s "$app_path/main.jsbundle" ]]; then
+            echo "::error::The Release app has no embedded main.jsbundle; it would need Metro"
+            exit 1
+          fi
+
+          app_name="$(basename "$app_path" .app)"
+          mkdir -p build/Payload
+          ditto "$app_path" "build/Payload/$app_name.app"
+          ipa_name="$app_name.ipa"
+          (cd build && zip -qr "$ipa_name" Payload)
+          echo "ipa_path=build/$ipa_name" >> "$GITHUB_OUTPUT"
+          echo "Packaged build/$ipa_name"
+
+      - name: Validate the generated IPA
+        shell: bash
+        env:
+          IPA_PATH: ${{ steps.package.outputs.ipa_path }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$IPA_PATH" || ! -s "$IPA_PATH" ]]; then
+            echo "::error::The IPA is missing or empty"
+            exit 1
+          fi
+          entries="$(unzip -Z1 "$IPA_PATH")"
+          plist_entry="$(printf '%s\n' "$entries" | grep -E '^Payload/[^/]+\.app/Info\.plist$' | head -n 1 || true)"
+          bundle_entry="$(printf '%s\n' "$entries" | grep -E '^Payload/[^/]+\.app/main\.jsbundle$' | head -n 1 || true)"
+          if [[ -z "$plist_entry" ]]; then
+            echo "::error::The IPA does not contain Payload/<App>.app/Info.plist"
+            exit 1
+          fi
+          if [[ -z "$bundle_entry" ]]; then
+            echo "::error::The IPA does not contain the embedded JavaScript bundle"
+            exit 1
+          fi
+          echo "Validated $IPA_PATH"
+          echo "Found $plist_entry and $bundle_entry"
+
+      - name: Upload the unsigned IPA
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.ipa_path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload diagnostic logs if the build fails
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-build-logs
+          path: |
+            build/logs/prebuild.log
+            build/logs/pod-install.log
+            build/logs/xcode-list.json
+            build/logs/xcodebuild.log
+          if-no-files-found: warn
+          retention-days: 14

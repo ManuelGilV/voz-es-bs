@@ -5,6 +5,7 @@ import {
   IOSOutputFormat,
   setAudioModeAsync,
   useAudioRecorder,
+  type RecordingOptions,
 } from 'expo-audio';
 import Constants from 'expo-constants';
 import { File } from 'expo-file-system';
@@ -42,6 +43,13 @@ const RECORDING_OPTIONS = {
   extension: '.wav',
   sampleRate: 16_000,
   numberOfChannels: 1,
+  bitRate: 256_000,
+  android: {
+    extension: '.m4a',
+    sampleRate: 16_000,
+    outputFormat: 'mpeg4',
+    audioEncoder: 'aac',
+  },
   ios: {
     extension: '.wav',
     outputFormat: IOSOutputFormat.LINEARPCM,
@@ -51,7 +59,8 @@ const RECORDING_OPTIONS = {
     linearPCMIsBigEndian: false,
     linearPCMIsFloat: false,
   },
-};
+  web: { mimeType: 'audio/webm' },
+} satisfies RecordingOptions;
 
 type SpeechStatus =
   | 'needs-model'
@@ -60,10 +69,11 @@ type SpeechStatus =
   | 'recording'
   | 'transcribing';
 
-// Keep whisper.rn as a dynamic import: its iOS native module is available only
-// in the EAS development build, not in Expo Go.
+// Keep whisper.rn as a dynamic import: its iOS native module is not included
+// in Expo Go and is available only in the installed iOS app build.
 async function loadWhisperContext(modelUri: string) {
-  const { initWhisper } = await import('whisper.rn');
+  // whisper.rn 0.7.4 exposes its root entry through the "index" subpath.
+  const { initWhisper } = await import('whisper.rn/index');
   return initWhisper({ filePath: modelUri });
 }
 
@@ -167,7 +177,7 @@ export default function App() {
       return;
     }
     if (!nativeSpeechAvailable) {
-      setMessage('Expo Go no incluye whisper.rn. Instala el development build de EAS para usar el micrófono con Whisper.');
+      setMessage('Expo Go no incluye whisper.rn. Instala el IPA para iPhone con Sideloadly para usar Whisper.');
       return;
     }
     if (!modelReady || !getInstalledWhisperModel()) {
@@ -223,6 +233,9 @@ export default function App() {
       setMessage('Reconociendo voz en el dispositivo…');
       const { promise } = context.transcribe(audioUri, {
         language: direction === 'es-bs' ? 'es' : 'bs',
+        translate: false,
+        // Keep CPU use modest on older phones such as iPhone 11.
+        maxThreads: 2,
       });
       const result = await promise;
       applyRecognizedText(result.result);
@@ -247,7 +260,7 @@ export default function App() {
       return;
     }
     if (!nativeSpeechAvailable) {
-      setMessage('Instala primero el development build de EAS; Expo Go no puede usar el modelo nativo.');
+      setMessage('Instala primero el IPA para iPhone con Sideloadly; Expo Go no puede usar el modelo nativo.');
       return;
     }
 
@@ -337,14 +350,14 @@ export default function App() {
               {!isIos
                 ? 'La integración de voz de esta fase está preparada para iPhone.'
                 : !nativeSpeechAvailable
-                  ? 'Instala el development build de EAS para descargar y ejecutar Whisper.'
+                  ? 'Instala el IPA para iPhone con Sideloadly para descargar y ejecutar Whisper.'
                   : modelReady
                 ? `${WHISPER_MODEL_NAME} está guardado en este iPhone (${MODEL_SIZE_LABEL}).`
                 : `Descarga única de ${WHISPER_MODEL_NAME} (${MODEL_SIZE_LABEL}). Requiere internet.`}
             </Text>
           </View>
           {!nativeSpeechAvailable ? (
-            <Text style={styles.buildRequiredLabel}>BUILD EAS</Text>
+            <Text style={styles.buildRequiredLabel}>USA IPA</Text>
           ) : speechStatus === 'downloading' ? (
             <View style={styles.downloadActions}>
               <Text style={styles.downloadPercent}>{downloadPercent}%</Text>
@@ -429,7 +442,7 @@ export default function App() {
           {isIos
             ? nativeSpeechAvailable
               ? 'La primera vez solicita permiso para usar el micrófono. El audio se procesa en el iPhone.'
-              : 'Expo Go no incluye el módulo Whisper. Abre esta app desde el development build de EAS.'
+              : 'Expo Go no incluye el módulo Whisper. Abre esta app desde el IPA instalado con Sideloadly.'
             : 'Esta fase de voz está preparada para iPhone.'}
         </Text>
 

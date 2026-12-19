@@ -5,7 +5,6 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
-    "newArchEnabled": true,
     "plugins": [
       [
         "expo-audio",
@@ -18,7 +17,12 @@
     ],
     "ios": {
       "supportsTablet": false,
-      "bundleIdentifier": "com.educationhubai.vozesbs"
+      "bundleIdentifier": "com.manuelgilv.vozesbs",
+      "buildNumber": "1",
+      "deploymentTarget": "16.4",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
       "package": "com.educationhubai.vozesbs",

@@ -1,76 +1,54 @@
 # Voz ES-BS — Fase 2: reconocimiento de voz offline
 
-La app conserva el prototipo de frases de la Fase 1 y añade grabación por turnos y transcripción local con `whisper.rn`/whisper.cpp. Esta fase **ya no se ejecuta en Expo Go**: `whisper.rn` contiene código nativo y necesita un development build de iOS.
+La app graba una frase y la transcribe en el iPhone con `whisper.rn`/whisper.cpp. Esta fase ya necesita código nativo de iOS, por lo que no funciona desde Expo Go. Para este proyecto, GitHub Actions compila un IPA sin firmar en macOS y Sideloadly lo firma en Windows para instalarlo en un iPhone.
 
-La frase se graba como WAV mono PCM de 16 kHz y 16 bits. Whisper recibe `es` o `bs` según el idioma de entrada seleccionado. El audio se procesa en el iPhone; la app no lo sube a un servicio. La traducción sigue siendo la lista pequeña de frases guardadas de la Fase 1, no una traducción libre.
+## Qué hace hoy y qué falta
 
-## Requisito de firma de iOS
+- Whisper reconoce voz en español (`es`) o bosnio (`bs`) según el idioma seleccionado. No traduce directamente entre ambos idiomas; su opción de traducción de ASR produciría inglés, por eso está desactivada.
+- La traducción es una búsqueda exacta en 14 frases locales. No hay un motor general offline ni servicios/API de traducción en línea. El texto libre se transcribe, pero no se traduce.
+- Esta fase no reproduce voz traducida (TTS). No es todavía un intérprete para conversación libre ni debe usarse como único medio para emergencias.
 
-Con Windows y sin Mac, EAS debe firmar el development build para instalarlo en un iPhone. Para esa firma necesitas Apple Developer Program de pago. Una cuenta Apple gratuita no puede firmar en EAS un build para un iPhone físico; el perfil gratuito de 7 días requiere Xcode en un Mac. Expo Go tampoco puede cargar `whisper.rn`.
+## Compilar e instalar desde Windows
 
-## Preparar el proyecto en Windows
+1. Sube el código a la rama `main` de GitHub o abre **Actions → Build unsigned iOS IPA → Run workflow**.
+2. Espera a que termine el workflow. Descarga el archivo `.ipa` directamente desde **Artifacts** de la ejecución; no hace falta extraer un ZIP de artefacto.
+3. En Windows, conecta el iPhone por USB, abre Sideloadly, selecciona el IPA, inicia sesión con tu Apple ID y pulsa **Start**.
+4. En el iPhone, acepta el perfil de desarrollador si iOS lo solicita. Con una cuenta gratuita, la firma caduca a los 7 días. El refresco automático de Sideloadly necesita que el PC esté activo y que el iPhone se conecte por USB o Wi-Fi; no lo des por garantizado durante el viaje si dejas el PC en casa.
 
-Abre PowerShell en la carpeta `voz-es-bs` y ejecuta:
+El artefacto del workflow está **sin firmar**: Sideloadly lo firma para tu dispositivo. El workflow no necesita Apple ID, certificados, EAS Build, Mac ni Xcode local. La compilación de Release incrusta el bundle JavaScript; el workflow falla si no encuentra `main.jsbundle`, así que la app instalada no necesita Metro ni Expo Go.
 
-```powershell
-npm install
-npm install --global eas-cli
-eas login
-eas build:configure
-eas device:create
-eas build --profile development --platform ios
-```
+## Dependencias nativas y configuración
 
-`eas device:create` registra el iPhone para la distribución interna. Sigue el enlace de instalación que entrega EAS y acepta el modo de desarrollador de iOS si el teléfono lo solicita. La primera compilación configura y firma el proyecto con el equipo de Apple autorizado.
+`npm ci` ejecuta los scripts de instalación normales. `whisper.rn` descarga su framework iOS precompilado y verifica el archivo; el workflow comprueba que `ios/rnwhisper.xcframework` exista antes del prebuild. Luego genera el proyecto iOS con Expo SDK 58 y ejecuta CocoaPods.
 
-Después, para trabajar a diario, inicia el servidor local de JavaScript:
-
-```powershell
-npx expo start --dev-client
-```
-
-Abre la app Voz ES-BS instalada (no Expo Go) y conéctala al servidor. Los cambios de JavaScript se reflejan sin crear otra app nativa. Si agregas o cambias un módulo nativo o un plugin de configuración, genera e instala otro development build con `eas build --profile development --platform ios`.
-
-Mientras la app se conecta a Metro en modo desarrollo, el iPhone y el PC necesitan una conexión de red local. El motor y el modelo no necesitan internet para transcribir una vez descargado el modelo. Para probar el funcionamiento completamente aislado de Metro, habrá que generar más adelante un build con JavaScript embebido.
+La app requiere iOS 16.4 o posterior. El permiso de micrófono se configura mediante el plugin de `expo-audio`; no utiliza `SFSpeechRecognizer`, por lo que no necesita `NSSpeechRecognitionUsageDescription`. `expo-dev-client` permanece entre las dependencias, pero el IPA de Release se prueba por la presencia del bundle embebido y arranca sin conectarse a Metro.
 
 ## Descargar el modelo en el iPhone
 
-En la pantalla, pulsa **Descargar** una vez con conexión. La app guarda y verifica `ggml-small-q5_1.bin` (190,085,487 bytes; unos 181 MiB) en el directorio persistente de documentos de la app, bajo `models/`. Si la descarga se interrumpe, se elimina el archivo parcial y se puede reintentar.
+Pulsa **Descargar** una vez con conexión. La app obtiene el modelo multilingüe `ggml-small-q5_1.bin` (190,085,487 bytes, aproximadamente 181 MiB) desde una revisión fijada de whisper.cpp, comprueba tamaño y SHA-256, y lo conserva en el directorio persistente `Documents/models/` de la app. No lo copies a `assets/` ni al repositorio. La grabación y la inferencia son locales después de descargarlo.
 
-El enlace de descarga está fijado a una revisión del repositorio de whisper.cpp y la app comprueba tamaño y SHA-256 antes de aceptar el modelo. No copies el modelo dentro de `assets/`: se descarga al dispositivo, así no aumenta el tamaño del binario de instalación.
-
-## Estructura
+## Estructura principal
 
 ```text
 voz-es-bs/
-├── App.tsx                         # pantalla, permisos, grabación y flujo de transcripción
-├── app.json                        # plugin de audio y permiso del micrófono
-├── eas.json                        # perfil development para EAS
-├── package.json                    # expo-audio, expo-file-system, whisper.rn
-├── tsconfig.json
+├── .github/workflows/build-ipa.yml  # Compilación y validación del IPA sin firma
+├── App.tsx                          # Interfaz, permisos, grabación y transcripción
+├── app.json                         # Plugin de audio, bundle ID y mínimo de iOS
+├── eas.json                         # Configuración antigua; no la usa el workflow
+├── package.json                     # Expo SDK 58 y módulos nativos
+├── package-lock.json
+├── tsconfig.json                     # Tipos compilados de whisper.rn para TS
 └── src/
-    ├── speech/
-    │   └── whisperModel.ts         # descarga, almacenamiento y verificación del modelo
-    └── translation/
-        └── offlinePhrasebook.ts    # catálogo local de frases de Fase 1
+    ├── speech/whisperModel.ts        # Descarga, almacenamiento y verificación
+    └── translation/offlinePhrasebook.ts # 14 pares de frases locales
 ```
 
-## Probar la Fase 2
+## Límites que conviene medir
 
-1. Instala el development build de EAS en tu iPhone.
-2. Descarga el modelo desde la propia pantalla una vez.
-3. Selecciona Español o Bosanski, pulsa **Hablar y transcribir**, concede acceso al micrófono y di una frase.
-4. Pulsa **Detener y transcribir**. El texto reconocido aparece en el campo de entrada. Si coincide con una frase guardada, también aparece su traducción.
-5. Activa modo avión y repite la prueba. Para separar el funcionamiento offline de la conexión a Metro, usa un build con JavaScript embebido en una fase posterior.
+- No es una transcripción en streaming: primero graba y después reconoce.
+- El archivo del modelo ocupa unos 181 MiB, pero esa cifra no representa el pico de RAM durante la inferencia. Se seleccionó `small-q5_1`, se limita a dos hilos y no se activa Extended Virtual Addressing. El contexto permanece cargado mientras la pantalla está abierta para evitar reinicializar Whisper en cada turno; aun así, hay que comprobar cierres por memoria, temperatura y latencia en el iPhone 11 real.
+- `whisper.rn` 0.7.4 publica una corrección de acceso al runtime para compatibilidad con RN 0.87. Este proyecto usa RN 0.88; el workflow comprueba la compilación, pero la compatibilidad completa y el comportamiento en el iPhone deben confirmarse con una instalación real.
+- Una cuenta Apple gratuita permite hasta tres apps instaladas por dispositivo y perfiles que caducan a los siete días. Si el viaje dura más de siete días y no llevas el PC para renovar la firma, la app puede dejar de abrirse; para uso continuo, valora la membresía de pago de Apple Developer.
+- La primera instalación del IPA y la descarga inicial del modelo requieren conexión. Después, la transcripción funciona localmente; las frases fuera de la lista no se traducen.
 
-## Límites conocidos en esta fase
-
-- Esta versión no escucha en streaming: primero graba y después transcribe.
-- Whisper small cuantizado ocupa alrededor de 181 MiB. El consumo de RAM supera el tamaño del archivo mientras se ejecuta; en teléfonos antiguos se medirá la latencia y la memoria antes de reducir el modelo a `base-q5_1`.
-- El bosnio tiene menos datos de entrenamiento que idiomas grandes. Revisa con la hablante nativa los resultados con acentos regionales, nombres propios y ruido.
-- Las traducciones permanecen restringidas al catálogo local; una frase reconocida que no esté en él no se traduce.
-- La primera instalación de dependencias, el primer development build y la descarga inicial del modelo requieren conexión. Una vez instalado el código con su bundle y el modelo, la captura y la inferencia son locales.
-
-## Siguiente fase
-
-La Fase 3 incorpora TTS offline con voces locales. Se mantendrá el development build y se verificará qué voces bosnias/croatas/serbias y españolas se pueden distribuir con licencia adecuada.
+Valida con la hablante nativa bosnia las 14 frases, y prueba un conjunto de frases nuevas en modo avión antes de confiar en el resultado durante el viaje.
