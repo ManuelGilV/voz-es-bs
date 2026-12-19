@@ -1,54 +1,82 @@
-# Voz ES-BS — Fase 2: reconocimiento de voz offline
+# Voz ES-BS — voz y traducción libre offline
 
-La app graba una frase y la transcribe en el iPhone con `whisper.rn`/whisper.cpp. Esta fase ya necesita código nativo de iOS, por lo que no funciona desde Expo Go. Para este proyecto, GitHub Actions compila un IPA sin firmar en macOS y Sideloadly lo firma en Windows para instalarlo en un iPhone.
+La app transcribe audio con Whisper y traduce texto libre entre español y bosnio con SMaLL-100. La transcripción y la traducción se ejecutan en el iPhone. La primera descarga de cada modelo sí requiere internet. Todavía no incluye TTS.
 
-## Qué hace hoy y qué falta
+## Qué hace esta fase
 
-- Whisper reconoce voz en español (`es`) o bosnio (`bs`) según el idioma seleccionado. No traduce directamente entre ambos idiomas; su opción de traducción de ASR produciría inglés, por eso está desactivada.
-- La traducción es una búsqueda exacta en 14 frases locales. No hay un motor general offline ni servicios/API de traducción en línea. El texto libre se transcribe, pero no se traduce.
-- Esta fase no reproduce voz traducida (TTS). No es todavía un intérprete para conversación libre ni debe usarse como único medio para emergencias.
+- Permite escribir o dictar una frase en español o bosnio.
+- Traduce cualquier texto admitido por el modelo; ya no busca una coincidencia en la lista fija de frases.
+- Al terminar una transcripción, intenta traducir el texto automáticamente.
+- Guarda SMaLL-100 en `Documents/models/small100/<revision>/` para mantenerlo después de cerrar la app.
+- Libera Whisper antes de traducir y el traductor antes de empezar otra grabación para reducir la memoria simultánea.
 
-## Compilar e instalar desde Windows
+El texto que se traduce puede incluir errores de transcripción. La calidad concreta español↔bosnio debe revisarse con la hablante nativa, especialmente en nombres, expresiones, frases muy breves y vocabulario especializado. No es una traducción certificada ni sirve como único apoyo en emergencias.
 
-1. Sube el código a la rama `main` de GitHub o abre **Actions → Build unsigned iOS IPA → Run workflow**.
-2. Espera a que termine el workflow. Descarga el archivo `.ipa` directamente desde **Artifacts** de la ejecución; no hace falta extraer un ZIP de artefacto.
-3. En Windows, conecta el iPhone por USB, abre Sideloadly, selecciona el IPA, inicia sesión con tu Apple ID y pulsa **Start**.
-4. En el iPhone, acepta el perfil de desarrollador si iOS lo solicita. Con una cuenta gratuita, la firma caduca a los 7 días. El refresco automático de Sideloadly necesita que el PC esté activo y que el iPhone se conecte por USB o Wi-Fi; no lo des por garantizado durante el viaje si dejas el PC en casa.
+## Modelo de traducción
 
-El artefacto del workflow está **sin firmar**: Sideloadly lo firma para tu dispositivo. El workflow no necesita Apple ID, certificados, EAS Build, Mac ni Xcode local. La compilación de Release incrusta el bundle JavaScript; el workflow falla si no encuentra `main.jsbundle`, así que la app instalada no necesita Metro ni Expo Go.
+La app usa la exportación int8 ONNX de SMaLL-100, que incluye los códigos `es` y `bs` y hace traducción directa entre idiomas. Los cuatro archivos se descargan desde una revisión fijada del repositorio `casawolice/small100-onnx`; pesan en conjunto 614,868,363 bytes (aprox. 586 MiB / 615 MB decimal). Antes de publicar cada archivo, la app comprueba tamaño y SHA-256 en bloques de 1 MiB, lo mueve desde `.part` y escribe un manifiesto de verificación. Guarda el modelo en `Documents`, no en la caché temporal; después de descargarlo, traducir no requiere red.
 
-## Dependencias nativas y configuración
+La exportación y el modelo están bajo MIT. Los avisos de SMaLL-100, el tokenizer y la biblioteca de hashes están en `THIRD_PARTY_NOTICES.md`.
 
-`npm ci` ejecuta los scripts de instalación normales. `whisper.rn` descarga su framework iOS precompilado y verifica el archivo; el workflow comprueba que `ios/rnwhisper.xcframework` exista antes del prebuild. Luego genera el proyecto iOS con Expo SDK 58 y ejecuta CocoaPods.
+Argos Translate no se usa porque su índice oficial actual no ofrece una ruta con bosnio. NLLB-200 sigue siendo otra referencia posible, pero su licencia es CC-BY-NC-4.0 y sus exportaciones móviles son mayores. SMaLL-100 evita esa restricción de licencia; hace falta comprobar su calidad real para este par con la hablante nativa.
 
-La app requiere iOS 16.4 o posterior. El permiso de micrófono se configura mediante el plugin de `expo-audio`; no utiliza `SFSpeechRecognizer`, por lo que no necesita `NSSpeechRecognitionUsageDescription`. `expo-dev-client` permanece entre las dependencias, pero el IPA de Release se prueba por la presencia del bundle embebido y arranca sin conectarse a Metro.
+## Expo Go y compilación para iPhone
 
-## Descargar el modelo en el iPhone
+La integración de ONNX Runtime es nativa. Esta fase **no funciona en Expo Go**. La versión npm 1.24.3 todavía contiene el acceso a `RCTCxxBridge`, retirado en React Native 0.88, y no instala el JSI por la ruta TurboModule. `patch-package` conserva una adaptación de `OnnxruntimeModule` a `RCTTurboModuleWithJSIBindings`; `npm ci` la aplica automáticamente.
 
-Pulsa **Descargar** una vez con conexión. La app obtiene el modelo multilingüe `ggml-small-q5_1.bin` (190,085,487 bytes, aproximadamente 181 MiB) desde una revisión fijada de whisper.cpp, comprueba tamaño y SHA-256, y lo conserva en el directorio persistente `Documents/models/` de la app. No lo copies a `assets/` ni al repositorio. La grabación y la inferencia son locales después de descargarlo.
+El podspec npm deja `onnxruntime-c` sin versión y CocoaPods resuelve una versión que intenta descargar desde un host que actualmente falla TLS. El workflow prepara el pod local desde `Microsoft.ML.OnnxRuntime` 1.30.0, fijado a su SHA-512 oficial de NuGet, y un config plugin lo añade al Podfile después de cada `prebuild --clean`. El archivo descargado solo vive durante el build y está excluido de Git.
+
+Este repositorio compila el IPA sin firma en GitHub Actions, sin Mac ni Xcode local. El flujo mantiene `macos-26`, Xcode 26.6, `npm ci` con scripts, el selector `VozESBS`, la comprobación de `main.jsbundle` y `archive: false`. Los errores de preparación del pod y de `pod install` se adjuntan como logs.
+
+1. En GitHub, abre **Actions → Build unsigned iOS IPA → Run workflow** (o sube los cambios a `main`).
+2. Descarga el artefacto `.ipa` de la ejecución.
+3. En Windows, firma e instala el IPA con Sideloadly.
+
+Para cambios solo de JavaScript/TypeScript también hace falta otro IPA con el flujo actual, porque el workflow empaqueta el bundle de producción dentro de la app. La cuenta Apple gratuita mantiene el límite previo de firma de siete días.
+
+## Preparar el proyecto desde Windows
+
+Desde la carpeta del proyecto:
+
+```powershell
+npm ci
+npm run typecheck
+```
+
+Luego genera el IPA mediante el workflow de GitHub Actions descrito arriba. No añadas los pesos ONNX a `assets/` ni al repositorio: la app los descarga una vez al almacenamiento persistente del iPhone.
+
+La descarga verifica SHA-256 contra el commit fijado, no solo el tamaño. Los archivos parciales no se reconocen como instalados y pueden reintentarse desde la pantalla. Los archivos ya presentes se vuelven a verificar si falta el manifiesto. Para borrar y volver a descargar el modelo, elimina los datos de la app y vuelve a instalarla.
+
+## Flujo de memoria
+
+Los dos modelos no se mantienen cargados juntos: después de transcribir, la app llama `release()` en Whisper antes de cargar ONNX Runtime; al volver a grabar, libera las dos sesiones ONNX antes de cargar Whisper. La traducción usa CPU con dos hilos, límite de 510 tokens de contenido más los tokens especiales y hasta 64 tokens generados. La separación reduce el pico de memoria, pero no garantiza que iOS no cierre la app en un iPhone 11 de 4 GB: la exportación ocupa 615 MB en disco y las sesiones, cachés y audio requieren memoria adicional.
+
+La comprobación de TypeScript y `expo config` no compilan CocoaPods ni Xcode. En Windows, `expo prebuild --platform ios` no genera el proyecto iOS; el build de macOS aún debe confirmar que el Pod local enlaza y que la adaptación TurboModule compila. Antes de usarla durante un viaje, valida en el iPhone 11: descarga, modo avión, frases cortas y cotidianas en ambas direcciones, memoria/temperatura y calidad con la hablante nativa. El plan de respaldo inmediato es Whisper con el vocabulario fijo que ya se probó.
 
 ## Estructura principal
 
 ```text
 voz-es-bs/
-├── .github/workflows/build-ipa.yml  # Compilación y validación del IPA sin firma
-├── App.tsx                          # Interfaz, permisos, grabación y transcripción
-├── app.json                         # Plugin de audio, bundle ID y mínimo de iOS
-├── eas.json                         # Configuración antigua; no la usa el workflow
-├── package.json                     # Expo SDK 58 y módulos nativos
+├── .github/workflows/build-ipa.yml
+├── App.tsx
+├── app.json                         # Plugin ONNX y pod local
+├── package.json                     # Expo SDK 58, Whisper, ONNX y patch-package
 ├── package-lock.json
-├── tsconfig.json                     # Tipos compilados de whisper.rn para TS
+├── THIRD_PARTY_NOTICES.md
+├── patches/
+│   └── onnxruntime-react-native+1.24.3.patch
+├── plugins/
+│   └── with-local-onnxruntime-c.js
+├── scripts/
+│   └── prepare-onnxruntime-ios.sh
+├── vendor/onnxruntime-c/
+│   └── onnxruntime-c.podspec       # El XCFramework se genera en CI, no se sube a Git
 └── src/
-    ├── speech/whisperModel.ts        # Descarga, almacenamiento y verificación
-    └── translation/offlinePhrasebook.ts # 14 pares de frases locales
+    ├── speech/whisperModel.ts       # Descarga y verificación de Whisper
+    └── translation/
+        ├── offlinePhrasebook.ts     # Lista antigua; ya no controla la traducción
+        ├── small100Model.ts         # Descarga persistente y hash SHA-256
+        ├── small100Tokenizer.ts     # Tokenización SentencePiece-BPE
+        ├── small100Translator.ts    # ONNX encoder + decodificación greedy
+        └── types.ts                 # Dirección español↔bosnio
 ```
-
-## Límites que conviene medir
-
-- No es una transcripción en streaming: primero graba y después reconoce.
-- El archivo del modelo ocupa unos 181 MiB, pero esa cifra no representa el pico de RAM durante la inferencia. Se seleccionó `small-q5_1`, se limita a dos hilos y no se activa Extended Virtual Addressing. El contexto permanece cargado mientras la pantalla está abierta para evitar reinicializar Whisper en cada turno; aun así, hay que comprobar cierres por memoria, temperatura y latencia en el iPhone 11 real.
-- `whisper.rn` 0.7.4 publica una corrección de acceso al runtime para compatibilidad con RN 0.87. Este proyecto usa RN 0.88; el workflow comprueba la compilación, pero la compatibilidad completa y el comportamiento en el iPhone deben confirmarse con una instalación real.
-- Una cuenta Apple gratuita permite hasta tres apps instaladas por dispositivo y perfiles que caducan a los siete días. Si el viaje dura más de siete días y no llevas el PC para renovar la firma, la app puede dejar de abrirse; para uso continuo, valora la membresía de pago de Apple Developer.
-- La primera instalación del IPA y la descarga inicial del modelo requieren conexión. Después, la transcripción funciona localmente; las frases fuera de la lista no se traducen.
-
-Valida con la hablante nativa bosnia las 14 frases, y prueba un conjunto de frases nuevas en modo avión antes de confiar en el resultado durante el viaje.

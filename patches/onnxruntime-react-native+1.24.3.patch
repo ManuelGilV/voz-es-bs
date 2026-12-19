@@ -1,0 +1,82 @@
+diff --git a/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.mm b/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.mm
+index 8155f92..d8387c6 100644
+--- a/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.mm
++++ b/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.mm
+@@ -5,45 +5,33 @@
+ #include "JsiMain.h"
+-
++
+ #import <Foundation/Foundation.h>
+-#import <React/RCTBridge+Private.h>
+-#import <React/RCTUtils.h>
++#import <React/RCTLog.h>
+ #import <ReactCommon/RCTTurboModule.h>
++#import <ReactCommon/RCTTurboModuleWithJSIBindings.h>
+ #import <jsi/jsi.h>
+-
++
+-@implementation OnnxruntimeModule
++// Register this legacy-compatible module as a TurboModule so React Native 0.88
++// supplies its JSI runtime directly instead of exposing the removed CxxBridge.
++@interface OnnxruntimeModule () <RCTTurboModule, RCTTurboModuleWithJSIBindings>
++@end
+-
++
+-@synthesize bridge = _bridge;
++@implementation OnnxruntimeModule
+-
++
+ static std::shared_ptr<onnxruntimejsi::Env> env;
+-
++
+ RCT_EXPORT_MODULE(Onnxruntime)
+-
++
+-- (void)setBridge:(RCTBridge*)bridge {
+-  _bridge = bridge;
++- (std::shared_ptr<facebook::react::TurboModule>)getTurboModule:
++    (const facebook::react::ObjCTurboModule::InitParams&)params {
++  return std::make_shared<facebook::react::ObjCTurboModule>(params);
+ }
+-
++
+-/**
+- * React native binding API to install onnxruntime JSI API
+- */
+-RCT_EXPORT_BLOCKING_SYNCHRONOUS_METHOD(install) {
+-  @try {
+-    RCTCxxBridge* cxxBridge = (RCTCxxBridge*)_bridge;
+-    if (cxxBridge == nil) {
+-      return @false;
+-    }
+-
+-    auto jsiRuntime = (facebook::jsi::Runtime*)cxxBridge.runtime;
+-    if (jsiRuntime == nil) {
+-      return @false;
+-    }
+-    auto& runtime = *jsiRuntime;
+-    auto jsiInvoker = _bridge.jsCallInvoker;
+-
+-    env = onnxruntimejsi::install(runtime, jsiInvoker);
+-
+-    return @true;
+-  } @catch (...) {
+-    return @false;
++- (void)installJSIBindingsWithRuntime:(facebook::jsi::Runtime&)runtime
++                          callInvoker:(const std::shared_ptr<facebook::react::CallInvoker>&)callInvoker {
++  try {
++    env = onnxruntimejsi::install(runtime, callInvoker);
++  } catch (const std::exception& error) {
++    RCTLogError(@"Onnxruntime JSI install failed: %s", error.what());
+   }
+ }
+-
++
+@@ -51,4 +39,4 @@ RCT_EXPORT_BLOCKING_SYNCHRONOUS_METHOD(install) {
+   env.reset();
+ }
+-
++
+-@end
++@end
+\ No newline at end of file

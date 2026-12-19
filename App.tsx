@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AudioModule,
   AudioQuality,
@@ -29,14 +29,24 @@ import {
   WHISPER_MODEL_BYTES,
   WHISPER_MODEL_NAME,
 } from './src/speech/whisperModel';
+import type { Direction } from './src/translation/types';
 import {
-  findPhraseTranslation,
-  phrasePairs,
-  type Direction,
-} from './src/translation/offlinePhrasebook';
+  downloadSmall100Model,
+  getInstalledSmall100Model,
+  SMALL100_MODEL_NAME,
+  SMALL100_MODEL_SIZE_LABEL,
+} from './src/translation/small100Model';
+import { Small100Translator } from './src/translation/small100Translator';
 
 const MAX_CHARACTERS = 500;
 const MODEL_SIZE_LABEL = `${Math.round(WHISPER_MODEL_BYTES / 1_000_000)} MB`;
+
+type TranslationStatus =
+  | 'needs-model'
+  | 'downloading'
+  | 'ready'
+  | 'loading'
+  | 'translating';
 
 // Whisper works best with mono, 16 kHz, 16-bit PCM WAV on this file-based path.
 const RECORDING_OPTIONS = {
@@ -82,7 +92,9 @@ type WhisperContext = Awaited<ReturnType<typeof loadWhisperContext>>;
 export default function App() {
   const recorder = useAudioRecorder(RECORDING_OPTIONS);
   const whisperContextRef = useRef<WhisperContext | null>(null);
+  const translatorRef = useRef<Small100Translator | null>(null);
   const downloadControllerRef = useRef<AbortController | null>(null);
+  const translationDownloadControllerRef = useRef<AbortController | null>(null);
 
   const [direction, setDirection] = useState<Direction>('es-bs');
   const [input, setInput] = useState('');
@@ -95,30 +107,51 @@ export default function App() {
     getInstalledWhisperModel() ? 'ready' : 'needs-model',
   );
   const [downloadPercent, setDownloadPercent] = useState(0);
+  const [translationModelReady, setTranslationModelReady] = useState(
+    () => getInstalledSmall100Model() !== null,
+  );
+  const [translationStatus, setTranslationStatus] = useState<TranslationStatus>(() =>
+    getInstalledSmall100Model() ? 'ready' : 'needs-model',
+  );
+  const [translationDownloadPercent, setTranslationDownloadPercent] = useState(0);
 
   const sourceLanguage = direction === 'es-bs' ? 'Español' : 'Bosanski';
   const targetLanguage = direction === 'es-bs' ? 'Bosanski' : 'Español';
   const isBusy =
     speechStatus === 'downloading' ||
     speechStatus === 'recording' ||
-    speechStatus === 'transcribing';
+    speechStatus === 'transcribing' ||
+    translationStatus === 'downloading' ||
+    translationStatus === 'loading' ||
+    translationStatus === 'translating';
   const isIos = Platform.OS === 'ios';
   const nativeSpeechAvailable =
     isIos && Constants.executionEnvironment !== 'storeClient';
-
-  const examples = useMemo(
-    () => phrasePairs.map((pair) => (direction === 'es-bs' ? pair.es : pair.bs)),
-    [direction],
-  );
+  const nativeTranslationAvailable =
+    isIos && Constants.executionEnvironment !== 'storeClient';
+  const allModelsReady = modelReady && translationModelReady;
 
   useEffect(
     () => () => {
       downloadControllerRef.current?.abort();
-      const context = whisperContextRef.current;
-      if (context) void context.release().catch(() => undefined);
+      translationDownloadControllerRef.current?.abort();
+      void releaseWhisperContext();
+      void releaseTranslator();
     },
     [],
   );
+
+  async function releaseWhisperContext() {
+    const context = whisperContextRef.current;
+    whisperContextRef.current = null;
+    if (context) await context.release().catch(() => undefined);
+  }
+
+  async function releaseTranslator() {
+    const translator = translatorRef.current;
+    translatorRef.current = null;
+    if (translator) await translator.release().catch(() => undefined);
+  }
 
   function changeDirection(nextDirection: Direction) {
     if (isBusy) return;
@@ -129,29 +162,57 @@ export default function App() {
     Keyboard.dismiss();
   }
 
-  function translate(text = input) {
+  async function translate(text = input) {
     Keyboard.dismiss();
     setTranslation(null);
     setMessage('');
 
     const cleanInput = text.trim();
     if (!cleanInput) {
-      setMessage('Escribe una frase para buscar su traducción.');
+      setMessage('Escribe una frase en español o bosnio para traducirla.');
       return;
     }
 
-    const result = findPhraseTranslation(cleanInput, direction);
-    if (result) {
-      setTranslation(result);
+    if (!nativeTranslationAvailable) {
+      setMessage('La traducción local necesita el IPA instalado; Expo Go no incluye ONNX Runtime.');
       return;
     }
 
-    setMessage(
-      'Esta frase aún no está en la lista local. La Fase 2 reconoce voz, pero todavía no traduce texto libre.',
-    );
+    const model = getInstalledSmall100Model();
+    if (!model) {
+      setTranslationModelReady(false);
+      setTranslationStatus('needs-model');
+      setMessage('Descarga primero el modelo de traducción; después podrá funcionar sin conexión.');
+      return;
+    }
+
+    try {
+      // Whisper and the translation model are large. Keep only one loaded at a time.
+      await releaseWhisperContext();
+
+      let translator = translatorRef.current;
+      if (!translator) {
+        setTranslationStatus('loading');
+        setMessage('Cargando el traductor local en este iPhone…');
+        translator = await Small100Translator.create(model);
+        translatorRef.current = translator;
+      }
+
+      setTranslationStatus('translating');
+      setMessage('Traduciendo en el dispositivo, sin enviar el texto a internet…');
+      const result = await translator.translate(cleanInput, direction);
+      setTranslation(result || 'No se obtuvo una traducción. Prueba con otra frase.');
+      setMessage('Traducción local lista. Comprueba los matices con una hablante nativa.');
+    } catch (error) {
+      const detail = error instanceof Error ? ` (${error.message})` : '';
+      setMessage(`No se pudo ejecutar el traductor local. Prueba una frase más corta.${detail}`);
+      await releaseTranslator();
+    } finally {
+      setTranslationStatus(getInstalledSmall100Model() ? 'ready' : 'needs-model');
+    }
   }
 
-  function applyRecognizedText(text: string) {
+  async function applyRecognizedText(text: string) {
     const cleanText = text.trim();
     if (!cleanText) {
       setMessage('No se detectó una frase. Prueba de nuevo hablando cerca del micrófono.');
@@ -160,15 +221,12 @@ export default function App() {
 
     setInput(cleanText.slice(0, MAX_CHARACTERS));
     setTranslation(null);
-    const phraseTranslation = findPhraseTranslation(cleanText, direction);
-    if (phraseTranslation) {
-      setTranslation(phraseTranslation);
-      setMessage('Voz transcrita en el dispositivo.');
-    } else {
-      setMessage(
-        'Voz transcrita en el dispositivo. Esta frase aún no está en la lista de traducciones.',
-      );
+    if (!getInstalledSmall100Model()) {
+      setMessage('Voz transcrita en el dispositivo. Descarga el modelo para traducir texto libre.');
+      return;
     }
+
+    await translate(cleanText);
   }
 
   async function startRecording() {
@@ -197,6 +255,7 @@ export default function App() {
       }
 
       await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await releaseTranslator();
       await recorder.prepareToRecordAsync();
       recorder.record();
       setTranslation(null);
@@ -238,7 +297,7 @@ export default function App() {
         maxThreads: 2,
       });
       const result = await promise;
-      applyRecognizedText(result.result);
+      await applyRecognizedText(result.result);
     } catch (error) {
       const detail = error instanceof Error ? ` (${error.message})` : '';
       setMessage(`No se pudo transcribir el audio. Prueba una frase más corta.${detail}`);
@@ -293,15 +352,48 @@ export default function App() {
     }
   }
 
+  async function downloadTranslationModel() {
+    if (!nativeTranslationAvailable) {
+      setMessage('Instala primero el IPA para iPhone con Sideloadly; Expo Go no incluye ONNX Runtime.');
+      return;
+    }
+
+    const controller = new AbortController();
+    translationDownloadControllerRef.current = controller;
+    setTranslationStatus('downloading');
+    setTranslationDownloadPercent(0);
+    setMessage('Descargando el modelo de traducción (~615 MB). La descarga solo se hace una vez.');
+
+    try {
+      await downloadSmall100Model((bytesWritten, totalBytes) => {
+        setTranslationDownloadPercent(
+          Math.min(100, Math.floor((bytesWritten / totalBytes) * 100)),
+        );
+      }, controller.signal);
+      setTranslationModelReady(true);
+      setTranslationStatus('ready');
+      setMessage('Modelo de traducción instalado. El texto se traducirá localmente, incluso sin conexión.');
+    } catch (error) {
+      const cancelled = error instanceof Error && error.name === 'AbortError';
+      setMessage(
+        cancelled
+          ? 'Descarga del traductor cancelada.'
+          : 'No se pudo descargar el traductor. Comprueba el espacio disponible y la conexión.',
+      );
+      const installed = getInstalledSmall100Model() !== null;
+      setTranslationModelReady(installed);
+      setTranslationStatus(installed ? 'ready' : 'needs-model');
+    } finally {
+      translationDownloadControllerRef.current = null;
+    }
+  }
+
   function cancelDownload() {
     downloadControllerRef.current?.abort();
   }
 
-  function selectExample(example: string) {
-    setInput(example);
-    setTranslation(null);
-    setMessage('');
-    translate(example);
+  function cancelTranslationDownload() {
+    translationDownloadControllerRef.current?.abort();
   }
 
   function clear() {
@@ -336,11 +428,55 @@ export default function App() {
         </View>
 
         <View style={styles.offlineBanner}>
-          <View style={[styles.offlineDot, !modelReady && styles.offlineDotPending]} />
+          <View style={[styles.offlineDot, !allModelsReady && styles.offlineDotPending]} />
           <Text style={styles.offlineText}>
-            {modelReady ? 'Voz disponible sin conexión' : 'Voz offline: instala el modelo'}
+            {allModelsReady
+              ? 'Voz y traducción listas sin conexión'
+              : modelReady
+                ? 'Voz offline; instala el traductor'
+                : translationModelReady
+                  ? 'Traducción offline; instala voz'
+                  : 'Instala los modelos para usar el modo offline'}
           </Text>
-          <Text style={styles.phaseTag}>FASE 2</Text>
+          <Text style={styles.phaseTag}>FASE 3</Text>
+        </View>
+
+        <View style={styles.modelCard}>
+          <View style={styles.modelCopy}>
+            <Text style={styles.cardLabel}>TRADUCCIÓN LIBRE OFFLINE</Text>
+            <Text style={styles.modelDescription}>
+              {!isIos
+                ? 'La traducción local de esta fase está preparada para iPhone.'
+                : !nativeTranslationAvailable
+                  ? 'Instala el IPA para iPhone con Sideloadly; Expo Go no incluye ONNX Runtime.'
+                  : translationModelReady
+                    ? `${SMALL100_MODEL_NAME} está guardado en este iPhone (${SMALL100_MODEL_SIZE_LABEL}).`
+                    : `Descarga única de ${SMALL100_MODEL_NAME} (${SMALL100_MODEL_SIZE_LABEL}). Requiere internet.`}
+            </Text>
+          </View>
+          {!nativeTranslationAvailable ? (
+            <Text style={styles.buildRequiredLabel}>USA IPA</Text>
+          ) : translationStatus === 'downloading' ? (
+            <View style={styles.downloadActions}>
+              <Text style={styles.downloadPercent}>{translationDownloadPercent}%</Text>
+              <Pressable accessibilityRole="button" onPress={cancelTranslationDownload}>
+                <Text style={styles.cancelText}>Cancelar</Text>
+              </Pressable>
+            </View>
+          ) : translationStatus === 'loading' || translationStatus === 'translating' ? (
+            <ActivityIndicator color="#137A58" />
+          ) : translationModelReady ? (
+            <Text style={styles.readyLabel}>LISTO</Text>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              disabled={isBusy}
+              onPress={downloadTranslationModel}
+              style={[styles.downloadButton, isBusy && styles.downloadButtonDisabled]}
+            >
+              <Text style={styles.downloadButtonText}>Descargar</Text>
+            </Pressable>
+          )}
         </View>
 
         <View style={styles.modelCard}>
@@ -420,14 +556,35 @@ export default function App() {
         <Pressable
           accessibilityRole="button"
           accessibilityState={{
-            disabled: !modelReady || !isIos || speechStatus === 'downloading' || speechStatus === 'transcribing',
+            disabled:
+              !modelReady ||
+              !nativeSpeechAvailable ||
+              speechStatus === 'downloading' ||
+              speechStatus === 'transcribing' ||
+              translationStatus === 'downloading' ||
+              translationStatus === 'loading' ||
+              translationStatus === 'translating',
           }}
-          disabled={!modelReady || !isIos || speechStatus === 'downloading' || speechStatus === 'transcribing'}
+          disabled={
+            !modelReady ||
+            !nativeSpeechAvailable ||
+            speechStatus === 'downloading' ||
+            speechStatus === 'transcribing' ||
+            translationStatus === 'downloading' ||
+            translationStatus === 'loading' ||
+            translationStatus === 'translating'
+          }
           onPress={speechStatus === 'recording' ? stopAndTranscribe : startRecording}
           style={[
             styles.speechButton,
             speechStatus === 'recording' && styles.speechButtonRecording,
-            (!modelReady || !isIos || speechStatus === 'downloading' || speechStatus === 'transcribing') &&
+            (!modelReady ||
+              !nativeSpeechAvailable ||
+              speechStatus === 'downloading' ||
+              speechStatus === 'transcribing' ||
+              translationStatus === 'downloading' ||
+              translationStatus === 'loading' ||
+              translationStatus === 'translating') &&
               styles.speechButtonDisabled,
           ]}
         >
@@ -453,6 +610,7 @@ export default function App() {
           </View>
           <TextInput
             accessibilityLabel={`Texto en ${sourceLanguage}`}
+            editable={!isBusy}
             multiline
             maxLength={MAX_CHARACTERS}
             onChangeText={(value) => {
@@ -468,7 +626,12 @@ export default function App() {
             value={input}
           />
           {input.length > 0 && (
-            <Pressable accessibilityRole="button" onPress={clear} style={styles.clearButton}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={isBusy}
+              onPress={clear}
+              style={styles.clearButton}
+            >
               <Text style={styles.clearButtonText}>Borrar texto</Text>
             </Pressable>
           )}
@@ -478,11 +641,21 @@ export default function App() {
 
         <Pressable
           accessibilityRole="button"
-          disabled={!input.trim() || isBusy}
+          disabled={!input.trim() || !translationModelReady || !nativeTranslationAvailable || isBusy}
           onPress={() => translate()}
-          style={[styles.translateButton, (!input.trim() || isBusy) && styles.translateButtonDisabled]}
+          style={[
+            styles.translateButton,
+            (!input.trim() || !translationModelReady || !nativeTranslationAvailable || isBusy) &&
+              styles.translateButtonDisabled,
+          ]}
         >
-          <Text style={styles.translateButtonText}>Buscar en frases guardadas</Text>
+          <Text style={styles.translateButtonText}>
+            {translationStatus === 'loading'
+              ? 'Cargando traductor…'
+              : translationStatus === 'translating'
+                ? 'Traduciendo…'
+                : 'Traducir texto libre'}
+          </Text>
           <Text style={styles.translateButtonArrow}>→</Text>
         </Pressable>
 
@@ -493,28 +666,12 @@ export default function App() {
               {translation}
             </Text>
           ) : (
-            <Text style={styles.resultPlaceholder}>La traducción guardada aparecerá aquí.</Text>
+            <Text style={styles.resultPlaceholder}>La traducción aparecerá aquí.</Text>
           )}
         </View>
 
-        <View style={styles.examplesSection}>
-          <Text style={styles.sectionLabel}>PRUEBA UNA FRASE GUARDADA</Text>
-          <View style={styles.exampleList}>
-            {examples.map((example) => (
-              <Pressable
-                accessibilityRole="button"
-                key={example}
-                onPress={() => selectExample(example)}
-                style={styles.exampleChip}
-              >
-                <Text style={styles.exampleText}>{example}</Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
-
         <Text style={styles.footnote}>
-          El reconocimiento usa Whisper local una vez descargado el modelo. La traducción sigue limitada a las frases incluidas y conviene validarlas con la hablante nativa.
+          Whisper transcribe localmente. SMaLL-100 traduce frases y texto cotidiano una vez descargado; conviene validar las traducciones con la hablante nativa, sobre todo expresiones y contexto.
         </Text>
       </ScrollView>
     </SafeAreaView>
@@ -656,6 +813,9 @@ const styles = StyleSheet.create({
     color: '#17694D',
     fontSize: 12,
     fontWeight: '800',
+  },
+  downloadButtonDisabled: {
+    opacity: 0.55,
   },
   sectionLabel: {
     color: '#6E7785',
@@ -835,28 +995,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 22,
     marginTop: 14,
-  },
-  examplesSection: {
-    marginBottom: 16,
-  },
-  exampleList: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    marginHorizontal: -4,
-  },
-  exampleChip: {
-    backgroundColor: '#FFFFFF',
-    borderColor: '#E1E6EC',
-    borderWidth: 1,
-    borderRadius: 22,
-    paddingVertical: 9,
-    paddingHorizontal: 12,
-    margin: 4,
-  },
-  exampleText: {
-    color: '#364353',
-    fontSize: 12,
-    fontWeight: '600',
   },
   footnote: {
     color: '#7D8794',

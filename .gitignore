@@ -10,3 +10,6 @@ build/
 *.ipa
 *.xcarchive
 *.dSYM.zip
+vendor/onnxruntime-c/onnxruntime.xcframework/
+vendor/onnxruntime-c/Headers/
+vendor/onnxruntime-c/LICENSE

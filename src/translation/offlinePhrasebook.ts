@@ -1,4 +1,6 @@
-export type Direction = 'es-bs' | 'bs-es';
+import type { Direction } from './types';
+
+export type { Direction } from './types';
 
 export type PhrasePair = {
   es: string;

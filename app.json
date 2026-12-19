@@ -13,7 +13,9 @@
           "enableBackgroundRecording": false,
           "enableBackgroundPlayback": false
         }
-      ]
+      ],
+      "onnxruntime-react-native",
+      "./plugins/with-local-onnxruntime-c"
     ],
     "ios": {
       "supportsTablet": false,

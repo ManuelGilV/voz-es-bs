@@ -52,6 +52,13 @@ jobs:
           fi
           echo "Verified $framework"
 
+      - name: Prepare verified local ONNX Runtime iOS pod
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          bash scripts/prepare-onnxruntime-ios.sh 2>&1 | tee build/logs/prepare-onnxruntime-ios.log
+
       - name: Generate the iOS project with Expo SDK 58
         shell: bash
         run: |
@@ -177,6 +184,7 @@ jobs:
           name: ios-build-logs
           path: |
             build/logs/prebuild.log
+            build/logs/prepare-onnxruntime-ios.log
             build/logs/pod-install.log
             build/logs/xcode-list.json
             build/logs/xcodebuild.log
